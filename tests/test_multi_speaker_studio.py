@@ -776,11 +776,11 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (230/220), mid_sil=260, and gomnivoice-vn-en-v4 handshake
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v5 handshake
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.07-gomnivoice-vn-en-v4")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.08-gomnivoice-vn-en-v5")
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
         self.assertIn('"g-group-ai-lab/g-omnivoice"', colab_src)
@@ -798,8 +798,8 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertIn('"qa_warnings"', kaggle_src)
         self.assertNotIn("tighten_duration", colab_src)
         self.assertNotIn("tighten_duration", kaggle_src)
-        self.assertIn("short_lim = 230 if is_vi_t else 220", colab_src)
-        self.assertIn("short_lim = 230 if is_vi_t else 220", kaggle_src)
+        self.assertIn("short_lim = 255 if is_vi_t else 230", colab_src)
+        self.assertIn("short_lim = 255 if is_vi_t else 230", kaggle_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", colab_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", kaggle_src)
 

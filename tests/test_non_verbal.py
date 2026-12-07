@@ -154,7 +154,7 @@ class TestNonVerbal(unittest.TestCase):
             "còn Alex Scott của Bournemouth nhận điểm 8,5 và chỉ số 2,41."
         )
         processed = preprocess_script_for_tts(sample, language="Auto")
-        self.assertIn("Derby Bắc London: Gabriel Magalyes giải cứu Arsenal hòa Tottenham một đều tại sân Gtech.", processed)
+        self.assertIn("Darby Bắc London: Gabriel Magalyes giải cứu Arsenal hòa Tottnum một đều tại sân Gtech.", processed)
         self.assertIn("cuối tháng chín,", processed)
         self.assertIn("trong tháng một,", processed)
         self.assertIn("Bournmoth", processed)

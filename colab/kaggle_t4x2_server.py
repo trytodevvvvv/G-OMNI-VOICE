@@ -533,7 +533,10 @@ def _apply_model_patches(m_inst):
             ref_weight = _calc_vn_en_syllable_weight(ref_text)
             if ref_weight <= 0:
                 return 0.0
-            speed_factor = max(1.0, ref_weight / ref_duration)
+            raw_speed = ref_weight / ref_duration
+            min_sf = 12.2 if ref_duration < 5.0 else 11.2
+            max_sf = 17.5 if ref_duration < 5.0 else 18.5
+            speed_factor = max(min_sf, min(max_sf, raw_speed))
             target_weight = _calc_vn_en_syllable_weight(target_text)
             est_duration = target_weight / speed_factor
         else:
@@ -642,7 +645,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.07-gomnivoice-vn-en-v4"
+SERVER_BUILD_VERSION = "2026.12.08-gomnivoice-vn-en-v5"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1023,9 +1026,9 @@ _QA_PROPER_ALIASES = {
     "bayern": ("bayern", "bayen", "ba yen"),
     "dortmund": ("dortmund", "dotmund", "dortmun", "docmun"),
     "milan": ("milan", "mi lan"),
-    "tottenham": ("tottenham", "totenham", "tót ten ham"),
+    "tottenham": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
     "gtech": ("gtech", "g-tech", "g tech", "gi tech", "ghi tech", "ghitech", "gitec", "gitek", "chi tech", "di tech"),
-    "derby": ("derby", "daby", "dabi", "dac bi", "dacbi", "dap bi", "dapbi", "dep bi", "depbi", "đơ bi", "đơ-bi", "đáp bi", "đép bi"),
+    "derby": ("derby", "darby", "daby", "dabi", "dac bi", "dacbi", "dap bi", "dapbi", "dep bi", "depbi", "đơ bi", "đơ-bi", "đáp bi", "đép bi"),
 }
 _QA_DRAW_SCORE_MAP = {
     "không": ("không", "0"),
@@ -1342,7 +1345,7 @@ def _smooth_mid_phrase_glitches(audio: np.ndarray, sr: int, text: str) -> np.nda
     p95 = float(np.percentile(rms, 95))
     if p95 < 1e-4:
         return audio
-    thresh = max(0.0045, p95 * 0.065)
+    thresh = max(0.008, p95 * 0.095)
     is_sil = rms < thresh
     active_idx = np.where(~is_sil)[0]
     if active_idx.size < 8:
@@ -1365,14 +1368,14 @@ def _smooth_mid_phrase_glitches(audio: np.ndarray, sr: int, text: str) -> np.nda
         elif not is_sil[i] and st is not None:
             gap_frames = i - st
             gap_rel = ((st + i) * 0.5 - span_start) / float(span_len)
-            near_sent = any(is_s and abs(gap_rel - r) <= 0.14 for r, is_s in punct_ratios)
-            near_comma = any((not is_s) and abs(gap_rel - r) <= 0.14 for r, is_s in punct_ratios)
+            near_sent = any(is_s and abs(gap_rel - r) <= 0.070 for r, is_s in punct_ratios)
+            near_comma = any((not is_s) and abs(gap_rel - r) <= 0.055 for r, is_s in punct_ratios)
             if near_sent:
-                min_f, keep_s = 38, int(0.095 * sr)
+                min_f, keep_s = 36, int(0.090 * sr)
             elif near_comma:
-                min_f, keep_s = 30, int(0.065 * sr)
+                min_f, keep_s = 28, int(0.062 * sr)
             else:
-                min_f, keep_s = 18, int(0.027 * sr)
+                min_f, keep_s = 14, int(0.018 * sr)
             if gap_frames >= min_f:
                 s_samp = st * hop + keep_s
                 e_samp = i * hop - keep_s
@@ -1519,8 +1522,8 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
             if not block_text.strip():
                 return np.zeros((1, 0), dtype=np.float32)
             is_vi_blk = bool(_QA_VN_DIACRITIC_RE.search(block_text)) or (str(resolved_lang or "").lower() in ("vietnamese", "vi"))
-            eff_chunk_len = 210 if is_vi_blk else 200
-            short_limit = 230 if is_vi_blk else 220
+            eff_chunk_len = 235 if is_vi_blk else 210
+            short_limit = 255 if is_vi_blk else 230
             if len(block_text) <= short_limit or req.duration is not None:
                 local_kwargs = kwargs.copy()
                 local_kwargs["language"] = _smart_chunk_language(block_text, resolved_lang)
@@ -2011,8 +2014,8 @@ def _execute_studio_batch(req: StudioBatchRequest):
 
             resolved_studio_lang = _resolve_request_language(req.language)
             is_vi_t = bool(_QA_VN_DIACRITIC_RE.search(norm_t)) or (str(resolved_studio_lang or "").lower() in ("vietnamese", "vi"))
-            short_lim = 230 if is_vi_t else 220
-            eff_c_len = 210 if is_vi_t else 200
+            short_lim = 255 if is_vi_t else 230
+            eff_c_len = 235 if is_vi_t else 210
             if len(norm_t) <= short_lim:
                 chunks = [norm_t]
             else:

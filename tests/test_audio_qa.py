@@ -221,6 +221,40 @@ class TestAutoQA(unittest.TestCase):
         self.assertFalse(r_yr["passed"])
         self.assertIn("garbled_year(202x)", r_yr["reasons"])
 
+    def test_v5_english_native_pronunciation_and_short_ref_duration_clamp(self):
+        from omnivoice.utils.non_verbal import preprocess_script_for_tts
+        from omnivoice.utils.proper_noun_filter import classify_segment_language
+        from omnivoice.utils.duration import RuleDurationEstimator
+
+        # 1. English-native respelling for irregular UK names (Tottenham -> Tottnum, Derby -> Darby, St -> Saint)
+        sample = (
+            "Derby Bắc London lần thứ 200, Arsenal hòa Tottenham 1-1 ngay tại St James' Park "
+            "đúng giây thứ 87 phút 49 đầy khó tin."
+        )
+        out = preprocess_script_for_tts(sample, language="Vietnamese")
+        self.assertIn("Darby", out)
+        self.assertIn("Tottnum", out)
+        self.assertIn("Saint James' Park", out)
+        self.assertIn("phút tám mươi bảy giây bốn mươi chín", out)
+        self.assertNotIn("giây thứ tám mươi bảy phút", out)
+
+        # Smart Auto Language Router still detects Tottnum & Darby as mixed VN+EN
+        seg_type, foreign = classify_segment_language("Trận Darby gặp Tottnum rất hấp dẫn.")
+        self.assertEqual(seg_type, "vi_en_mixed")
+        self.assertIn("Darby", foreign)
+        self.assertIn("Tottnum", foreign)
+
+        # 2. Short 3s reference audio with extra silence cannot skew duration via overly low speed_factor
+        est = RuleDurationEstimator()
+        short_ref_text = "Bản tin bóng đá sáng nay rất nóng."  # ~8 words (~28 weight)
+        target_long = (
+            "Trong khi đó, Ngoại hạng Anh gây chấn động khi công bố toàn văn phán quyết "
+            "chín trăm năm mươi tám trang vụ vi phạm tài chính của Manchester City."
+        )
+        # Even if 3s clip has 0.6s extra dead air (raw speed ~ 28/3.5 = 8.0), clamp at 12.2 keeps duration tight
+        dur_3s = est.estimate_duration(target_long, short_ref_text, ref_duration=3.5)
+        self.assertLess(dur_3s, 9.5)
+
 
 if __name__ == "__main__":
     unittest.main()

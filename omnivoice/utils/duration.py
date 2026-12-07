@@ -298,7 +298,10 @@ class RuleDurationEstimator:
             ref_weight = calculate_vn_en_syllable_weight(ref_text)
             if ref_weight <= 0:
                 return 0.0
-            speed_factor = max(1.0, ref_weight / ref_duration)
+            raw_speed = ref_weight / ref_duration
+            min_sf = 12.2 if ref_duration < 5.0 else 11.2
+            max_sf = 17.5 if ref_duration < 5.0 else 18.5
+            speed_factor = max(min_sf, min(max_sf, raw_speed))
             target_weight = calculate_vn_en_syllable_weight(target_text)
             estimated_duration = target_weight / speed_factor
         else:

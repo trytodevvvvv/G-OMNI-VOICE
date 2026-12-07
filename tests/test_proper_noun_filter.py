@@ -18,11 +18,14 @@ class TestProperNounFilterAndRouter(unittest.TestCase):
         )
         out = apply_smart_proper_noun_filter(sample)
         for kept in (
-            "Arsenal", "Tottenham", "Derby", "Gtech",
+            "Arsenal", "Gtech",
             "Manchester United", "Liverpool", "Chelsea",
             "Aston Villa", "Champions League", "School", "Schedule",
         ):
             self.assertIn(kept, out)
+        # Irregular UK spellings are respelled to English-native phonetics in v5
+        self.assertIn("Tottnum", out)
+        self.assertIn("Darby", out)
 
     def test_curated_european_non_english_respelling(self):
         sample = (

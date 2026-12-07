@@ -52,7 +52,10 @@ _QA_PROPER_ALIASES = {
     "london": ("london", "lân đơn", "lần đơn", "luân đôn"),
     "bayern": ("bayern", "bayen", "ba yen"),
     "milan": ("milan", "mi lan"),
-    "tottenham": ("tottenham", "totenham", "tót ten ham"),
+    "tottenham": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
+    "tottnum": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
+    "derby": ("derby", "darby", "daby", "dabi", "đơ bi", "đơ-bi"),
+    "darby": ("derby", "darby", "daby", "dabi", "đơ bi", "đơ-bi"),
 }
 _QA_DRAW_SCORE_MAP = {
     "không": ("không", "0"),

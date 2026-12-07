@@ -364,11 +364,15 @@ _DATE_HYPHEN_PATTERN = re.compile(
     r"(?i)(?<![^\W_])(ngày|đêm|sáng|chiều|tối|hôm)\s+(\d{1,2})\s*[-/]\s*(\d{1,2})(?![\d\-/])"
 )
 _SINGLE_DAY_DATE_PATTERN = re.compile(
-    r"(?i)(?<![^\W_])(ngày)\s+0?([1-9]|10)\s+(tháng)\b"
+    r"(?i)(?<![^\W_])(ngày|đêm|sáng|chiều|tối|hôm)\s+0?([1-9]|10)\s+(tháng)\b"
 )
 _MATCH_CLOCK_PATTERN = re.compile(
     r"(?i)(?:(?:giây\s+thứ|phút\s+thứ|phút|giây)\s+)?(?<![\d:])\b(\d{1,3}):([0-5]\d)\b(?![\d:])"
 )
+_INVERTED_MATCH_CLOCK_PATTERN = re.compile(
+    r"(?i)(?<![^\W_])giây\s+(?:thứ\s+)?(\d{1,3})\s+phút\s+([0-5]?\d)\b"
+)
+_ST_PROPER_PREFIX_PATTERN = re.compile(r"\bSt\.?\s+([A-Z][a-z]{2,})")
 _ADDED_TIME_PATTERN = re.compile(r"(?<![\d])\b(45|90|105|120)\s*\+\s*(\d{1,2})\b(?![\d])")
 _FORMATION_PATTERN = re.compile(r"(?<![\d\-/])\b([3-5])-([1-5])-([1-5])(?:-([1-3]))?\b(?![\d\-/])")
 _SCORELINE_PATTERN = re.compile(r"(?<![\d\-/])\b(\d{1,2})-(\d{1,2})\b(?![\d\-/]|\.\d)")
@@ -574,6 +578,19 @@ def normalize_vietnamese_sports_and_text(text: str) -> str:
         return f"phút {_vn_int_to_words(mm)} giây {_vn_int_to_words(ss)}"
 
     result = _MATCH_CLOCK_PATTERN.sub(_repl_match_clock, result)
+
+    # 3d. Tự động sửa lỗi gõ ngược đồng hồ trong kịch bản ('giây thứ 87 phút 49' -> 'phút tám mươi bảy giây bốn mươi chín')
+    def _repl_inverted_clock(m: re.Match) -> str:
+        mm = int(m.group(1))
+        ss = int(m.group(2))
+        if mm > 130:
+            return m.group(0)
+        return f"phút {_vn_int_to_words(mm)} giây {_vn_int_to_words(ss)}"
+
+    result = _INVERTED_MATCH_CLOCK_PATTERN.sub(_repl_inverted_clock, result)
+
+    # 3e. Bung tiền tố viết tắt tiếng Anh 'St' / 'St.' trước tên sân/địa danh (St James' Park -> Saint James' Park)
+    result = _ST_PROPER_PREFIX_PATTERN.sub(r"Saint \1", result)
 
     # 4. Phút bù giờ / quy tắc cộng (90+5 -> chín mươi cộng năm, 50+1 -> năm mươi cộng một)
     def _repl_added_time(m: re.Match) -> str:

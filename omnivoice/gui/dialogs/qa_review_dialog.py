@@ -18,11 +18,30 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
-    QCheckBox, QMessageBox, QWidget
+    QCheckBox, QMessageBox, QWidget, QProgressBar
 )
 
 from omnivoice.gui.styles import get_theme_tokens
 from omnivoice.utils.audio_mastering import apply_youtube_broadcast_mastering, write_synchronized_srt
+
+
+def _synth_and_save_single(text: str, out_path: str, colab_client, synth_kwargs: dict) -> float:
+    if not colab_client or not colab_client.is_configured():
+        raise RuntimeError("Chưa kết nối Colab / Kaggle GPU.")
+    wav, sr = colab_client.generate(text, **synth_kwargs)
+    if wav is None or len(wav) == 0:
+        raise RuntimeError("Server không trả về dữ liệu âm thanh.")
+    arr = np.squeeze(wav)
+    if arr.dtype == np.int16:
+        arr_f = arr.astype(np.float32) / 32768.0
+    else:
+        arr_f = arr.astype(np.float32)
+    sr_val = int(sr or 24000)
+    arr_f = apply_youtube_broadcast_mastering(arr_f, sr_val, target_lufs=-14.0)
+    arr_i16 = np.clip(arr_f * 32767.0, -32768, 32767).astype(np.int16)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    sf.write(out_path, arr_i16, sr_val)
+    return round(float(arr_f.size) / float(sr_val), 4)
 
 
 class _SingleSegmentRegenWorker(QThread):
@@ -38,25 +57,45 @@ class _SingleSegmentRegenWorker(QThread):
 
     def run(self):
         try:
-            if not self.colab_client or not self.colab_client.is_configured():
-                raise RuntimeError("Chưa kết nối Colab / Kaggle GPU.")
-            wav, sr = self.colab_client.generate(self.text, **self.synth_kwargs)
-            if wav is None or len(wav) == 0:
-                raise RuntimeError("Server không trả về dữ liệu âm thanh.")
-            arr = np.squeeze(wav)
-            if arr.dtype == np.int16:
-                arr_f = arr.astype(np.float32) / 32768.0
-            else:
-                arr_f = arr.astype(np.float32)
-            sr_val = int(sr or 24000)
-            arr_f = apply_youtube_broadcast_mastering(arr_f, sr_val, target_lufs=-14.0)
-            arr_i16 = np.clip(arr_f * 32767.0, -32768, 32767).astype(np.int16)
-            os.makedirs(os.path.dirname(os.path.abspath(self.out_path)), exist_ok=True)
-            sf.write(self.out_path, arr_i16, sr_val)
-            dur = round(float(arr_f.size) / float(sr_val), 4)
+            dur = _synth_and_save_single(self.text, self.out_path, self.colab_client, self.synth_kwargs)
             self.finished.emit(self.seq, self.out_path, dur, "")
         except Exception as exc:
             self.finished.emit(self.seq, self.out_path, 0.0, str(exc))
+
+
+class _BatchSegmentRegenWorker(QThread):
+    item_started = Signal(int, int, int)         # seq, index_1based, total
+    item_finished = Signal(int, str, float, str) # seq, out_path, new_dur, error_msg
+    batch_finished = Signal(int, int, bool)      # succeeded, failed, cancelled
+
+    def __init__(self, jobs: list, colab_client, synth_kwargs: dict, parent=None):
+        super().__init__(parent)
+        self.jobs = list(jobs or [])
+        self.colab_client = colab_client
+        self.synth_kwargs = dict(synth_kwargs or {})
+        self._cancel_requested = False
+
+    def request_cancel(self):
+        self._cancel_requested = True
+
+    def run(self):
+        total = len(self.jobs)
+        succeeded = 0
+        failed = 0
+        cancelled = False
+        for idx, (seq, text, out_path) in enumerate(self.jobs, start=1):
+            if self._cancel_requested:
+                cancelled = True
+                break
+            self.item_started.emit(seq, idx, total)
+            try:
+                dur = _synth_and_save_single(text, out_path, self.colab_client, self.synth_kwargs)
+                succeeded += 1
+                self.item_finished.emit(seq, out_path, dur, "")
+            except Exception as exc:
+                failed += 1
+                self.item_finished.emit(seq, out_path, 0.0, str(exc))
+        self.batch_finished.emit(succeeded, failed, cancelled)
 
 
 class QAReviewDialog(QDialog):
@@ -70,14 +109,15 @@ class QAReviewDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🛡️ Duyệt & Tạo Lại Riêng Câu Lỗi (1-Click QA Review)")
-        self.resize(1060, 620)
+        self.setWindowTitle("🛡️ Duyệt & Tạo Lại Câu Lỗi (1-Click QA Review)")
+        self.resize(1080, 640)
         self.records = list(records or [])
         self.colab_client = colab_client
         self.synth_kwargs = dict(synth_kwargs or {})
         self.synced_srt_path = synced_srt_path or ""
         self.pause_sec = float(pause_sec or 0.0)
         self._active_workers = {}
+        self._batch_worker = None
         self._row_widgets = {}  # seq -> dict of widgets
 
         self._player = QMediaPlayer(self)
@@ -95,17 +135,14 @@ class QAReviewDialog(QDialog):
         layout.setSpacing(10)
 
         warn_cnt = sum(1 for r in self.records if r.get("qa_reasons"))
-        title = QLabel(
-            f"🛡️ DUYỆT & TẠO LẠI RIÊNG CÂU LỖI · "
-            f"<span style='color: {'#f59e0b' if warn_cnt else '#10b981'};'>"
-            f"{warn_cnt} câu cảnh báo / {len(self.records)} tổng câu</span>"
-        )
-        title.setStyleSheet(f"font-size: 15.5px; font-weight: 800; color: {t['accent_text']};")
-        layout.addWidget(title)
+        self.lbl_title = QLabel()
+        self.lbl_title.setStyleSheet(f"font-size: 15.5px; font-weight: 800; color: {t['accent_text']};")
+        layout.addWidget(self.lbl_title)
 
         hint = QLabel(
             "Nghe thử từng file trực tiếp, sửa nhanh chính tả hoặc chèn <code>{từ|cách đọc}</code> ngay trên ô chữ, "
-            "rồi bấm <b>🔄 Gen lại</b> để ghi đè đúng file <code>.wav</code> đó trong ~2 giây (tự động chuẩn hóa -14 LUFS & cập nhật lại file <code>.srt</code>)."
+            "rồi bấm <b>🔄 Gen lại</b> từng câu hoặc <b>🔄 Tạo lại toàn bộ</b> để ghi đè hàng loạt các câu đang hiển thị "
+            "(tự động chuẩn hóa -14 LUFS & cập nhật lại file <code>.srt</code>)."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
@@ -118,11 +155,29 @@ class QAReviewDialog(QDialog):
         filter_row.addWidget(self.chk_only_warnings)
         filter_row.addStretch()
 
+        self.btn_regen_all = QPushButton("🔄 Tạo lại toàn bộ")
+        self.btn_regen_all.setProperty("class", "btnPrimaryAction")
+        self.btn_regen_all.setToolTip("Tự động tạo lại tuần tự toàn bộ các câu đang hiển thị trong bảng.")
+        self.btn_regen_all.clicked.connect(self._regen_all_displayed)
+        filter_row.addWidget(self.btn_regen_all)
+
+        self.btn_cancel_batch = QPushButton("⏹ Dừng tạo hàng loạt")
+        self.btn_cancel_batch.setProperty("class", "btnDanger")
+        self.btn_cancel_batch.setVisible(False)
+        self.btn_cancel_batch.clicked.connect(self._cancel_batch_regen)
+        filter_row.addWidget(self.btn_cancel_batch)
+
         self.btn_stop_play = QPushButton("⏹ Dừng nghe")
         self.btn_stop_play.setProperty("class", "btnSecondary")
         self.btn_stop_play.clicked.connect(self._stop_playback)
         filter_row.addWidget(self.btn_stop_play)
         layout.addLayout(filter_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFixedHeight(20)
+        layout.addWidget(self.progress_bar)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
@@ -148,6 +203,35 @@ class QAReviewDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
+
+        self._refresh_header_counts()
+
+    def _refresh_header_counts(self):
+        warn_cnt = sum(1 for r in self.records if r.get("qa_reasons"))
+        self.lbl_title.setText(
+            f"🛡️ DUYỆT & TẠO LẠI CÂU LỖI · "
+            f"<span style='color: {'#f59e0b' if warn_cnt else '#10b981'};'>"
+            f"{warn_cnt} câu cảnh báo / {len(self.records)} tổng câu</span>"
+        )
+        self.chk_only_warnings.setText(f"Chỉ hiển thị các câu có cảnh báo Auto-QA ({warn_cnt} câu)")
+
+    def _update_batch_button_state(self):
+        running = self._is_batch_running()
+        cnt = len(self._row_widgets)
+        if running:
+            self.btn_regen_all.setEnabled(False)
+            self.btn_regen_all.setText("⏳ Đang tạo hàng loạt...")
+            self.btn_cancel_batch.setVisible(True)
+            self.btn_cancel_batch.setEnabled(True)
+            self.chk_only_warnings.setEnabled(False)
+        else:
+            self.btn_cancel_batch.setVisible(False)
+            self.chk_only_warnings.setEnabled(True)
+            self.btn_regen_all.setEnabled(cnt > 0)
+            self.btn_regen_all.setText(f"🔄 Tạo lại toàn bộ ({cnt} câu)" if cnt > 0 else "🔄 Tạo lại toàn bộ")
+
+    def _is_batch_running(self) -> bool:
+        return bool(self._batch_worker is not None and self._batch_worker.isRunning())
 
     def _populate_table(self):
         only_warn = self.chk_only_warnings.isChecked()
@@ -198,6 +282,8 @@ class QAReviewDialog(QDialog):
                 "btn_regen": btn_regen,
             }
 
+        self._update_batch_button_state()
+
     def _stop_playback(self):
         try:
             self._player.stop()
@@ -230,6 +316,8 @@ class QAReviewDialog(QDialog):
                     pass
 
     def _regen_segment(self, seq: int):
+        if self._is_batch_running():
+            return
         w = self._row_widgets.get(seq)
         if not w:
             return
@@ -267,6 +355,136 @@ class QAReviewDialog(QDialog):
         self._active_workers[seq] = worker
         worker.start()
 
+    def _regen_all_displayed(self):
+        if self._is_batch_running():
+            return
+        if any(wk.isRunning() for wk in self._active_workers.values()):
+            QMessageBox.information(self, "Đang xử lý", "Vui lòng đợi câu đang tạo lẻ hoàn tất trước khi chạy hàng loạt.")
+            return
+        if not self.colab_client or not self.colab_client.is_configured():
+            QMessageBox.warning(self, "Chưa kết nối GPU", "Chưa kết nối Colab / Kaggle GPU để tạo lại hàng loạt.")
+            return
+
+        ordered_items = sorted(self._row_widgets.items(), key=lambda kv: kv[1]["row"])
+        jobs = []
+        skipped = 0
+        for seq, w in ordered_items:
+            txt = w["txt_edit"].text().strip()
+            out_path = w["rec"].get("path", "")
+            if txt and out_path:
+                jobs.append((seq, txt, out_path))
+            else:
+                skipped += 1
+
+        if not jobs:
+            QMessageBox.information(self, "Không có câu hợp lệ", "Không có câu nào trong danh sách hiện tại đủ nội dung và đường dẫn để tạo lại.")
+            return
+
+        if len(jobs) >= 10:
+            reply = QMessageBox.question(
+                self,
+                "Xác nhận tạo lại hàng loạt",
+                f"Bạn sắp tạo lại toàn bộ {len(jobs)} câu đang hiển thị và ghi đè file .wav hiện có.\nTiếp tục?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        self._stop_playback()
+        try:
+            self._player.setSource(QUrl())
+        except Exception:
+            pass
+
+        for _seq, w in self._row_widgets.items():
+            w["btn_regen"].setEnabled(False)
+            w["txt_edit"].setReadOnly(True)
+
+        self.progress_bar.setMaximum(len(jobs))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat(f"Đang tạo lại %v / {len(jobs)} câu...")
+        self.progress_bar.setVisible(True)
+        self.lbl_status.setText(
+            f"⏳ Bắt đầu tạo lại hàng loạt {len(jobs)} câu trên Colab/Kaggle GPU"
+            + (f" (bỏ qua {skipped} câu thiếu thông tin)" if skipped else "")
+            + "..."
+        )
+
+        self._batch_worker = _BatchSegmentRegenWorker(
+            jobs=jobs,
+            colab_client=self.colab_client,
+            synth_kwargs=self.synth_kwargs,
+            parent=self,
+        )
+        self._batch_worker.item_started.connect(self._on_batch_item_started)
+        self._batch_worker.item_finished.connect(self._on_batch_item_finished)
+        self._batch_worker.batch_finished.connect(self._on_batch_finished)
+        self._update_batch_button_state()
+        self._batch_worker.start()
+
+    def _cancel_batch_regen(self):
+        if self._is_batch_running():
+            self._batch_worker.request_cancel()
+            self.btn_cancel_batch.setEnabled(False)
+            self.lbl_status.setText("⏹ Đang dừng sau khi hoàn tất câu hiện tại...")
+
+    def _on_batch_item_started(self, seq: int, idx: int, total: int):
+        w = self._row_widgets.get(seq)
+        if w:
+            w["btn_regen"].setText("⏳ Đang gen...")
+            self.table.scrollToItem(w["item_seq"])
+        self.lbl_status.setText(f"⏳ [{idx}/{total}] Đang tạo lại câu #{seq:02d} trên Colab/Kaggle GPU...")
+
+    def _on_batch_item_finished(self, seq: int, out_path: str, new_dur: float, error: str):
+        self.progress_bar.setValue(self.progress_bar.value() + 1)
+        w = self._row_widgets.get(seq)
+        if w:
+            w["btn_regen"].setText("🔄 Gen lại")
+        if error:
+            if w:
+                w["lbl_qa"].setText(f"❌ Lỗi gen")
+                w["lbl_qa"].setToolTip(error)
+                w["lbl_qa"].setStyleSheet("color: #ef4444; font-weight: 700; padding: 0 6px;")
+            return
+        if w:
+            w["rec"]["text"] = w["txt_edit"].text().strip()
+            w["rec"]["duration"] = new_dur
+            w["rec"]["qa_reasons"] = []
+            w["rec"]["qa_score"] = 1.0
+            w["item_seq"].setText(f"#{seq:02d} ({new_dur:.1f}s)")
+            w["lbl_qa"].setText("✅ Đã sửa sạch")
+            w["lbl_qa"].setStyleSheet("color: #10b981; font-weight: 700; padding: 0 6px;")
+        self._refresh_header_counts()
+        if self.synced_srt_path:
+            try:
+                write_synchronized_srt(self.records, self.synced_srt_path, pause_sec=self.pause_sec)
+            except Exception:
+                pass
+
+    def _on_batch_finished(self, succeeded: int, failed: int, cancelled: bool):
+        for _seq, w in self._row_widgets.items():
+            w["btn_regen"].setEnabled(True)
+            w["btn_regen"].setText("🔄 Gen lại")
+            w["txt_edit"].setReadOnly(False)
+        self.progress_bar.setVisible(False)
+        self._refresh_header_counts()
+        self._update_batch_button_state()
+        if self.synced_srt_path and succeeded > 0:
+            try:
+                write_synchronized_srt(self.records, self.synced_srt_path, pause_sec=self.pause_sec)
+            except Exception:
+                pass
+        if cancelled:
+            self.lbl_status.setText(
+                f"⏹ Đã dừng tạo hàng loạt · Thành công {succeeded} câu"
+                + (f", lỗi {failed} câu." if failed else ".")
+            )
+        elif failed > 0:
+            self.lbl_status.setText(f"⚠️ Hoàn tất tạo lại hàng loạt: {succeeded} câu thành công, {failed} câu lỗi (di chuột vào nhãn đỏ để xem lỗi).")
+        else:
+            self.lbl_status.setText(f"✅ Đã tạo lại sạch toàn bộ {succeeded} câu (-14 LUFS) và cập nhật phụ đề .srt!")
+
     def _on_regen_finished(self, seq: int, out_path: str, new_dur: float, error: str):
         w = self._row_widgets.get(seq)
         if w:
@@ -285,6 +503,7 @@ class QAReviewDialog(QDialog):
             w["lbl_qa"].setText("✅ Đã sửa sạch")
             w["lbl_qa"].setStyleSheet("color: #10b981; font-weight: 700; padding: 0 6px;")
 
+        self._refresh_header_counts()
         if self.synced_srt_path:
             try:
                 write_synchronized_srt(self.records, self.synced_srt_path, pause_sec=self.pause_sec)
@@ -294,6 +513,9 @@ class QAReviewDialog(QDialog):
 
     def closeEvent(self, event):
         self._stop_playback()
+        if self._is_batch_running():
+            self._batch_worker.request_cancel()
+            self._batch_worker.wait(2500)
         for wk in self._active_workers.values():
             if wk.isRunning():
                 wk.wait(1500)
