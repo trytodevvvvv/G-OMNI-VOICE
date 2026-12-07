@@ -1,0 +1,216 @@
+import unittest
+import numpy as np
+
+from omnivoice.utils.audio_qa import (
+    detect_internal_silence_glitches,
+    score_asr_transcript,
+    evaluate_audio_qa,
+)
+
+
+class TestAutoQA(unittest.TestCase):
+    def _make_speech(self, dur_s: float, sr: int = 24000) -> np.ndarray:
+        t = np.arange(int(dur_s * sr)) / sr
+        return (0.25 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+
+    def _make_silence(self, dur_s: float, sr: int = 24000) -> np.ndarray:
+        return np.zeros(int(dur_s * sr), dtype=np.float32)
+
+    def test_layer1_catches_mid_phrase_pause_without_comma(self):
+        sr = 24000
+        # 0.41s hard pause inside a sentence with zero commas (like "phán | quyết")
+        bad_wav = np.concatenate([
+            self._make_speech(1.2, sr),
+            self._make_silence(0.41, sr),
+            self._make_speech(1.2, sr),
+        ])
+        res = detect_internal_silence_glitches(
+            bad_wav, sr, "Và đây là Bản tin bóng đá sáng ngày bảy tháng mười hai."
+        )
+        self.assertFalse(res["passed"])
+        self.assertIn("mid_phrase_pause_no_comma", str(res["reason"]))
+
+        # Clean fluent sentence with no internal gap >= 0.28s passes
+        good_wav = self._make_speech(2.4, sr)
+        res_ok = detect_internal_silence_glitches(
+            good_wav, sr, "Và đây là Bản tin bóng đá sáng ngày bảy tháng mười hai."
+        )
+        self.assertTrue(res_ok["passed"])
+
+    def test_layer2_catches_dropped_phay_tram_and_stutter(self):
+        # 1. Dropped 'phẩy' (7,4 -> "7 4") must FAIL
+        r_bad_dec = score_asr_transcript(
+            "còn Yaya Toure nhận thêm bảy phẩy bốn triệu bảng không kê khai.",
+            "còn Yaya Toure nhận thêm 7 4 triệu bảng không kê khai",
+        )
+        self.assertFalse(r_bad_dec["passed"])
+        self.assertIn("missing_decimal_phay", r_bad_dec["reasons"])
+
+        # Proper decimal (either "7,4" or "bảy phẩy bốn") must PASS
+        r_ok_dec1 = score_asr_transcript(
+            "còn Yaya Toure nhận thêm bảy phẩy bốn triệu bảng không kê khai.",
+            "còn Yaya Toure nhận thêm 7,4 triệu bảng không kê khai",
+        )
+        self.assertTrue(r_ok_dec1["passed"])
+
+        # 2. Dropped 'trăm' (958 -> "9 58") must FAIL, while "958" passes
+        r_bad_hun = score_asr_transcript(
+            "toàn văn phán quyết chín trăm năm mươi tám trang vụ vi phạm tài chính",
+            "toàn văn phán quyết 9 58 trang vụ vi phạm tài chính",
+        )
+        self.assertFalse(r_bad_hun["passed"])
+        self.assertIn("missing_hundred_tram", r_bad_hun["reasons"])
+
+        r_ok_hun = score_asr_transcript(
+            "toàn văn phán quyết chín trăm năm mươi tám trang vụ vi phạm tài chính",
+            "toàn văn phán quyết 958 trang vụ vi phạm tài chính",
+        )
+        self.assertTrue(r_ok_hun["passed"])
+
+        # 3. Stutter repetition ("Sunday Sunday") must FAIL
+        r_stutter = score_asr_transcript(
+            "Trong khi đó, tờ The Sun on Sunday bất ngờ tung tin đồn Phil Foden.",
+            "Trong khi đó, tờ The Sun on Sunday Sunday bất ngờ tung tin đồn Phil Foden.",
+        )
+        self.assertFalse(r_stutter["passed"])
+        self.assertTrue(any("stutter_repeat" in x for x in r_stutter["reasons"]))
+
+    def test_unified_evaluate_retry_hints_and_real_wav_detection(self):
+        sr = 24000
+        # Pause-only defect should hint 'resynthesize' (never speed-compressing)
+        pause_wav = np.concatenate([
+            self._make_speech(1.0, sr),
+            self._make_silence(0.41, sr),
+            self._make_speech(1.0, sr),
+        ])
+        res = evaluate_audio_qa(
+            pause_wav,
+            sr,
+            "Và đây là Bản tin bóng đá sáng ngày bảy tháng mười hai.",
+            asr_text="Và đây là Bản tin bóng đá sáng ngày 7 tháng 12.",
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["retry_hint"], "resynthesize")
+
+        # ASR defect should hint 'resynthesize'
+        good_wav = self._make_speech(2.0, sr)
+        res_asr = evaluate_audio_qa(
+            good_wav,
+            sr,
+            "còn Yaya Toure nhận thêm bảy phẩy bốn triệu bảng không kê khai.",
+            asr_text="còn Yaya Toure nhận thêm 7 4 triệu bảng không kê khai",
+        )
+        self.assertFalse(res_asr["passed"])
+        self.assertEqual(res_asr["retry_hint"], "resynthesize")
+
+    def test_layer2_v8_catches_swallowed_clubs_scores_years_without_false_positives(self):
+        # 1. File #1 regression: swallowed "Arsenal hòa Tottenham một đều" -> "Asnon hòa tốt Ammoud đều"
+        r_f1 = score_asr_transcript(
+            "Đơ-bi Bắc London lần thứ hai trăm khép lại đầy kịch tính, khi Gabriel Magalyes đánh đầu giải cứu Arsenal hòa Tottenham một đều, sau siêu phẩm ngả bàn đèn của Mohammed Kudus.",
+            "Đờ bí bắc lần đơn lần thứ 200 khép lại đầy kịch tính khi Gabriel Magalius đánh đầu giải cứu Asnon hòa tốt Ammoud đều sau siêu phẩm ngã ban đen của Mohammed Qudus.",
+        )
+        self.assertFalse(r_f1["passed"])
+        self.assertTrue(any("garbled_name" in x for x in r_f1["reasons"]))
+        self.assertTrue(any("garbled_score" in x for x in r_f1["reasons"]))
+
+        # 2. File #50 regression: dropped 'trăm' in year 2028 -> Whisper outputs "2020-28"
+        r_f50 = score_asr_transcript(
+            "Trong khi đó, tại Belfast ngày sáu tháng mười hai, lễ bốc thăm vòng loại Euro hai nghìn không trăm hai mươi tám xác định các bảng đấu khởi tranh từ tháng ba năm hai nghìn không trăm hai mươi bảy.",
+            "Trong khi đó tại Belfast ngày 6 tháng 12 lễ bốc thăm vòng loại Euro 2020-28 xác định các bản đấu khởi tranh từ tháng 3 năm 2027.",
+        )
+        self.assertFalse(r_f50["passed"])
+        self.assertIn("missing_hundred_tram", r_f50["reasons"])
+
+        # 3. File #72 regression: "A-xi Milan" misread as "CC Milan"
+        r_f72 = score_asr_transcript(
+            "Theo tin đồn chuyển nhượng từ truyền thông Italy như Il Corriere dello Sport và Sport Mediaset, A-xi Milan đang theo sát đội trưởng Bruno Fernandes.",
+            "Theo tin đồn chuyển nhượng từ truyền thông Italy như Il Corriere dello Sport và Sport Mediaset, CC Milan đang theo sát đội trưởng Bruno Fernandes.",
+        )
+        self.assertFalse(r_f72["passed"])
+        self.assertTrue(any("ac_milan" in x for x in r_f72["reasons"]))
+
+        # 4. Zero false positives on legitimate Vietnamese reduplications & '%'
+        r_song = score_asr_transcript(
+            "Song song, nhà báo Fabrizio Romano tiết lộ Milan sẵn sàng chi 80 triệu euro.",
+            "Xong xong nhà báo Fabrizio Romano tiết lộ Milan sẵn sàng chi 80 triệu euro.",
+        )
+        self.assertTrue(r_song["passed"])
+
+        r_ngay = score_asr_transcript(
+            "Phiên kháng cáo dự kiến mở màn ngay ngày bảy tháng mười hai tại London.",
+            "Phiên kháng cáo dự kiến mở màn ngày ngày mùng 7 tháng 12 tại London.",
+        )
+        self.assertTrue(r_ngay["passed"])
+
+        r_pct = score_asr_transcript(
+            "Thầy trò huấn luyện viên Niko Kovac kiểm soát bóng sáu mươi ba phần trăm và sớm định đoạt trận đấu.",
+            "Thầy trò huấn luyện viên Niko Kovac kiểm soát bóng 63% và sớm định đoạt trận đấu.",
+        )
+        self.assertTrue(r_pct["passed"])
+
+    def test_soft_breath_commas_and_v8_lexicon(self):
+        from omnivoice.utils.non_verbal import preprocess_script_for_tts
+
+        long_sent = (
+            "Derby Bắc London lần thứ 200 khép lại đầy kịch tính "
+            "khi Gabriel Magalhaes đánh đầu giải cứu Arsenal hòa Tottenham 1-1 "
+            "sau siêu phẩm ngả bàn đèn của Mohammed Kudus."
+        )
+        out = preprocess_script_for_tts(long_sent, language="Vietnamese")
+        self.assertIn(", khi Gabriel Magalyes", out)
+        self.assertIn(", sau siêu phẩm", out)
+
+        # Short sentence without comma stays untouched
+        short_sent = "Và đây là Bản tin bóng đá sáng ngày 7 tháng 12."
+        self.assertNotIn(",", preprocess_script_for_tts(short_sent, language="Vietnamese"))
+
+        # AC Milan, LPBank & Football Insider lexicon
+        out_lex = preprocess_script_for_tts("AC Milan, LPBank V-League và Football Insider", language="Vietnamese")
+        self.assertIn("A-xi Milan", out_lex)
+        self.assertIn("Lơ-pê-băng", out_lex)
+        self.assertIn("Football In-sai-đơ", out_lex)
+
+        # File #2 inner 29-word clause between commas gets soft breath comma + <=20-word clean chunks
+        from omnivoice.utils.text import chunk_text_punctuation
+        s2 = (
+            "Trong khi đó, Ngoại hạng Anh gây chấn động khi công bố toàn văn phán quyết 958 trang "
+            "vụ vi phạm tài chính của Manchester City, chỉ đích danh hàng loạt lãnh đạo cấp cao trước phiên kháng cáo."
+        )
+        out_s2 = preprocess_script_for_tts(s2, language="Vietnamese")
+        self.assertIn(", khi công bố toàn văn phán quyết", out_s2)
+        chunks_s2 = chunk_text_punctuation(out_s2, chunk_len=108, min_chunk_len=22)
+        self.assertTrue(len(chunks_s2) >= 2)
+        # Never split "phán | quyết" across chunk boundaries
+        for ch in chunks_s2:
+            self.assertFalse(ch.rstrip().endswith("phán"))
+            self.assertFalse(ch.lstrip().startswith("quyết"))
+
+    def test_v9_micro_pauses_and_202x_year_glitch(self):
+        sr = 24000
+        # 3 choppy 0.20s micro-pauses inside a single comma-free chunk must FAIL
+        choppy_wav = np.concatenate([
+            self._make_speech(0.7, sr),
+            self._make_silence(0.20, sr),
+            self._make_speech(0.7, sr),
+            self._make_silence(0.20, sr),
+            self._make_speech(0.7, sr),
+            self._make_silence(0.20, sr),
+            self._make_speech(0.7, sr),
+        ])
+        res_chop = detect_internal_silence_glitches(
+            choppy_wav, sr, "khi công bố toàn văn phán quyết chín trăm năm mươi tám trang"
+        )
+        self.assertFalse(res_chop["passed"])
+        self.assertIn("choppy_micro_pauses", str(res_chop["reason"]))
+
+        # File #72 regression: 2027 swallowed into 2007 must FAIL
+        r_yr = score_asr_transcript(
+            "A-xi Milan đang theo sát đội trưởng Bruno Fernandes cho mùa hè hai nghìn không trăm hai mươi bảy.",
+            "A-xi Milan đang theo sát đội trưởng Bruno Fernandes cho mùa hè 2007.",
+        )
+        self.assertFalse(r_yr["passed"])
+        self.assertIn("garbled_year(202x)", r_yr["reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()

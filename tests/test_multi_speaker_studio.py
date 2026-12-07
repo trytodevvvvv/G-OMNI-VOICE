@@ -1,0 +1,902 @@
+import os
+import sys
+import unittest
+
+# Ensure project root is in path
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from PySide6.QtWidgets import QApplication
+from omnivoice_desktop import MultiSpeakerStudioWorker, WorkflowWidget
+
+
+class TestMultiSpeakerStudioScriptParser(unittest.TestCase):
+    def test_parse_sample_script(self):
+        sample_script = """
+#1 Most people sleep about eight hours a night. That's one-third of your life gone.
+#1 Some rare people, with a lucky gene, feel fine on six.
+#1 You? Zero hours of sleep. Not one minute. Ever. So what happens?
+#1 Amazing. And awful. Usually both at once.
+#1 Your name is Theo. You're sixteen. Tonight, like every night, you're awake.
+#3 Goodnight, Theo.
+#2 Night, Mia.
+#1 She means it. You just nod.
+#1 Here's how it works.
+#2 It's just hot bean water.
+#3 Did you do my math?
+#2 It's two a.m. What else would I do?
+#5 Fascinating. Could I keep him... for a year?
+#4 Absolutely not.
+"""
+        segments = MultiSpeakerStudioWorker.parse_script(sample_script)
+        self.assertEqual(len(segments), 14)
+
+        # Global sequence check
+        for idx, seg in enumerate(segments):
+            self.assertEqual(seg['global_seq'], idx + 1)
+
+        # First 5 lines belong to speaker 1 with turn_idx 1..5
+        for i in range(5):
+            self.assertEqual(segments[i]['speaker_id'], 1)
+            self.assertEqual(segments[i]['turn_idx'], i + 1)
+
+        # Line 6: #3 Goodnight, Theo. -> Speaker 3, turn 1
+        self.assertEqual(segments[5]['speaker_id'], 3)
+        self.assertEqual(segments[5]['turn_idx'], 1)
+        self.assertEqual(segments[5]['text'], "Goodnight, Theo.")
+
+        # Line 7: #2 Night, Mia. -> Speaker 2, turn 1
+        self.assertEqual(segments[6]['speaker_id'], 2)
+        self.assertEqual(segments[6]['turn_idx'], 1)
+        self.assertEqual(segments[6]['text'], "Night, Mia.")
+
+        # Line 8: #1 She means it. You just nod. -> Speaker 1, turn 6
+        self.assertEqual(segments[7]['speaker_id'], 1)
+        self.assertEqual(segments[7]['turn_idx'], 6)
+
+        # Line 13: #5 Fascinating... -> Speaker 5, turn 1
+        self.assertEqual(segments[12]['speaker_id'], 5)
+        self.assertEqual(segments[12]['turn_idx'], 1)
+
+        # Line 14: #4 Absolutely not. -> Speaker 4, turn 1
+        self.assertEqual(segments[13]['speaker_id'], 4)
+        self.assertEqual(segments[13]['turn_idx'], 1)
+
+    def test_continuation_lines_without_prefix(self):
+        text = """
+#1 First sentence by speaker 1.
+Second sentence continuing speaker 1.
+#2 Speaker 2 starts here.
+Another line by speaker 2.
+"""
+        segments = MultiSpeakerStudioWorker.parse_script(text)
+        self.assertEqual(len(segments), 4)
+        self.assertEqual(segments[0]['speaker_id'], 1)
+        self.assertEqual(segments[0]['turn_idx'], 1)
+        self.assertEqual(segments[1]['speaker_id'], 1)
+        self.assertEqual(segments[1]['turn_idx'], 2)
+        self.assertEqual(segments[2]['speaker_id'], 2)
+        self.assertEqual(segments[2]['turn_idx'], 1)
+        self.assertEqual(segments[3]['speaker_id'], 2)
+        self.assertEqual(segments[3]['turn_idx'], 2)
+
+    def test_bracketed_and_colon_syntax(self):
+        text = """
+[#1] Bracketed format
+[Speaker 2] Bracketed speaker format
+3: Colon format
+#4: Hash and colon format
+"""
+        segments = MultiSpeakerStudioWorker.parse_script(text)
+        self.assertEqual(len(segments), 4)
+        self.assertEqual(segments[0]['speaker_id'], 1)
+        self.assertEqual(segments[0]['text'], "Bracketed format")
+        self.assertEqual(segments[1]['speaker_id'], 2)
+        self.assertEqual(segments[1]['text'], "Bracketed speaker format")
+        self.assertEqual(segments[2]['speaker_id'], 3)
+        self.assertEqual(segments[2]['text'], "Colon format")
+        self.assertEqual(segments[3]['speaker_id'], 4)
+        self.assertEqual(segments[3]['text'], "Hash and colon format")
+
+
+class TestMultiSpeakerStudioUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv)
+
+    def setUp(self):
+        self.wf = WorkflowWidget(workflow_id=1, workflow_name="Studio Test Session")
+
+    def test_tab_structure_and_navigation(self):
+        # Tabs should be 4: Voice clone (0), Voice srt (1), Multi-speaker (2), Multi-speaker-Studio (3)
+        self.assertEqual(self.wf.tabs.count(), 4)
+        self.assertEqual(self.wf.tabs.tabText(3), "Multi-speaker-Studio")
+
+        # Switching to tab index 3
+        self.wf.switch_tab(3)
+        self.assertEqual(self.wf.tabs.currentIndex(), 3)
+        self.assertTrue(self.wf.btn_tab_studio.isChecked())
+        self.assertFalse(self.wf.btn_tab_clone.isChecked())
+        self.assertFalse(self.wf.btn_tab_multi.isChecked())
+
+    def test_roster_defaults_and_add_character(self):
+        # Table column count should be 5
+        self.assertEqual(self.wf.table_studio_roster.columnCount(), 5)
+        headers = [self.wf.table_studio_roster.horizontalHeaderItem(i).text() for i in range(5)]
+        self.assertEqual(headers, ["ID", "Giọng Mẫu (.pt)", "Tốc Độ", "Cảm Xúc / Phong Cách", "Xóa"])
+
+        # Initial defaults should have 3 rows (#1, #2, #3)
+        self.assertEqual(self.wf.table_studio_roster.rowCount(), 3)
+        item0 = self.wf.table_studio_roster.item(0, 0)
+        self.assertEqual(item0.text(), "#1")
+
+        # Add a character (#4) with custom speed and instruct
+        self.wf.add_studio_roster_row(char_id=4, speed=1.1, instruct="Giọng bác sĩ")
+        self.assertEqual(self.wf.table_studio_roster.rowCount(), 4)
+        item3 = self.wf.table_studio_roster.item(3, 0)
+        self.assertEqual(item3.text(), "#4")
+
+        # Verify StudioComboBox and completer disabled (Unikey-safe)
+        w_voice = self.wf.table_studio_roster.cellWidget(3, 1)
+        w_speed = self.wf.table_studio_roster.cellWidget(3, 2)
+        w_inst = self.wf.table_studio_roster.cellWidget(3, 3)
+        self.assertIsNone(w_speed.completer())
+        self.assertIsNone(w_inst.completer())
+
+        # Verify get_studio_roster_data
+        data = self.wf.get_studio_roster_data()
+        self.assertEqual(len(data), 4)
+        self.assertEqual(data[3]["id"], 4)
+        self.assertTrue(len(data[3]["name"]) > 0)
+        self.assertAlmostEqual(data[3]["speed"], 1.1, places=2)
+        self.assertEqual(data[3]["instruct"], "Giọng bác sĩ")
+        # Row 0 default emotion "Mặc định (Tự nhiên)" should resolve to empty instruct
+        self.assertEqual(data[0]["instruct"], "")
+
+        # Verify delete row button at col 4
+        btn_del = self.wf.table_studio_roster.cellWidget(3, 4)
+        self.assertIsNotNone(btn_del)
+        self.assertIn(btn_del.text(), ["×", "✕"])
+        self.wf.remove_studio_roster_row(3)
+        self.assertEqual(self.wf.table_studio_roster.rowCount(), 3)
+
+    def test_realtime_stats_and_missing_warning(self):
+        # Script with #1, #2, #5
+        self.wf.txt_studio_script.setPlainText("#1 Hello Theo.\n#2 Hey there.\n#5 Unknown character speaking.")
+        stats = self.wf.lbl_studio_stats.text()
+        self.assertIn("Dòng thoại: 3", stats)
+        self.assertIn("#1, #2, #5", stats)
+        # Default roster only has #1, #2, #3, so #5 should be flagged as unassigned
+        self.assertIn("⚠️ Chưa phân vai: #5", stats)
+
+    def test_serialization_to_dict_and_from_dict(self):
+        self.wf.txt_studio_script.setPlainText("#1 Line one\n#2 Line two")
+        self.wf.cb_studio_naming.setCurrentIndex(1)
+        self.wf.chk_studio_merge.setChecked(False)
+        self.wf.spin_studio_pause.setValue(0.75)
+
+        saved_data = self.wf.to_dict()
+        # Kịch bản thô không lưu lại trong cấu hình để khi mở app luôn mới tinh
+        self.assertEqual(saved_data["studio_script"], "")
+        self.assertEqual(saved_data["studio_naming"], 1)
+        self.assertEqual(saved_data["studio_merge"], False)
+        self.assertEqual(saved_data["studio_pause"], 0.75)
+        self.assertIsInstance(saved_data["studio_roster"], list)
+
+        # Restore into a fresh workflow widget (kịch bản được xóa sạch khi mở app)
+        wf2 = WorkflowWidget(workflow_id=2, workflow_name="Restored Session")
+        wf2.from_dict(saved_data)
+        self.assertEqual(wf2.txt_studio_script.toPlainText(), "")
+        self.assertEqual(wf2.cb_studio_naming.currentIndex(), 1)
+        self.assertEqual(wf2.chk_studio_merge.isChecked(), False)
+        self.assertAlmostEqual(wf2.spin_studio_pause.value(), 0.75, places=2)
+
+    def test_studio_ui_splitter_presets_and_emotion_mapping(self):
+        # 1. Verify QSplitter layout across all 4 tabs
+        self.assertTrue(hasattr(self.wf, "clone_splitter"))
+        self.assertEqual(self.wf.clone_splitter.count(), 2)
+        self.assertTrue(hasattr(self.wf, "srt_splitter"))
+        self.assertEqual(self.wf.srt_splitter.count(), 2)
+        self.assertTrue(hasattr(self.wf, "podcast_splitter"))
+        self.assertEqual(self.wf.podcast_splitter.count(), 2)
+        self.assertTrue(hasattr(self.wf, "studio_splitter"))
+        self.assertEqual(self.wf.studio_splitter.count(), 2)
+        self.assertTrue(hasattr(self.wf, "studio_right_splitter"))
+        self.assertEqual(self.wf.studio_right_splitter.count(), 2)
+        self.assertTrue(hasattr(self.wf, "roster_header_frame"))
+        self.assertEqual(self.wf.roster_header_frame.height(), 32)
+        self.assertFalse(self.wf.table_studio_roster.horizontalHeader().isVisible())
+        self.assertTrue(os.path.exists(os.path.join("user_data", "omnivoice", "assets", "chevron_down.png")))
+
+        # Test auto-populate 10 characters from script & 1-click speed sync
+        self.wf.reset_studio_roster_defaults()
+        cb_sp_0 = self.wf.table_studio_roster.cellWidget(0, 2)
+        cb_sp_0.setCurrentText("0.95x")
+        script_10 = "\n".join(f"#{i} Dialogue line for speaker {i}." for i in range(1, 11))
+        self.wf.txt_studio_script.setPlainText(script_10)
+        self.wf.auto_populate_studio_roster_from_script()
+        self.assertEqual(self.wf.table_studio_roster.rowCount(), 10)
+        self.assertIn("Tổng: 10 giọng", self.wf.lbl_studio_roster_count.text())
+
+        # Change row 1 speed to 1.2x, then sync all from row 0 (0.95x)
+        self.wf.table_studio_roster.cellWidget(1, 2).setCurrentText("1.2x")
+        self.wf.sync_studio_roster_speed_from_first()
+        for r in range(10):
+            self.assertEqual(self.wf.table_studio_roster.cellWidget(r, 2).currentText(), "0.95x")
+
+        # 2. Add characters with diverse speeds and legacy/preset emotions
+        self.wf.table_studio_roster.setRowCount(0)
+        # Char 1: speed 0.8 -> should match "0.8x", emotion "Dẫn chuyện"
+        self.wf.add_studio_roster_row(char_id=1, name="Narrator", speed=0.8, instruct="Dẫn chuyện")
+        # Char 2: legacy emotion string "Trầm ấm, truyền cảm (Dẫn chuyện)" -> normalized to "Dẫn chuyện"
+        self.wf.add_studio_roster_row(char_id=2, name="Hero", speed=1.05, instruct="Trầm ấm, truyền cảm (Dẫn chuyện)")
+        # Char 3: emotion "Mặc định" -> should resolve to empty string
+        self.wf.add_studio_roster_row(char_id=3, name="Mia", speed=1.2, instruct="Mặc định")
+
+        data = self.wf.get_studio_roster_data()
+        self.assertEqual(len(data), 3)
+
+        # Check Char 1
+        self.assertAlmostEqual(data[0]["speed"], 0.8, places=2)
+        self.assertEqual(data[0]["instruct"], "Dẫn chuyện")
+
+        # Check Char 2 normalized from legacy
+        self.assertAlmostEqual(data[1]["speed"], 1.05, places=2)
+        self.assertEqual(data[1]["instruct"], "Dẫn chuyện")
+
+        # Check Char 3 default empty
+        self.assertAlmostEqual(data[2]["speed"], 1.2, places=2)
+        self.assertEqual(data[2]["instruct"], "")
+
+        # Verify combobox widget behavior
+        cb_speed_0 = self.wf.table_studio_roster.cellWidget(0, 2)
+        cb_inst_0 = self.wf.table_studio_roster.cellWidget(0, 3)
+        self.assertFalse(cb_speed_0.isEditable())
+        self.assertFalse(cb_inst_0.isEditable())
+        self.assertEqual(cb_speed_0.currentText(), "0.8x")
+        self.assertEqual(cb_inst_0.currentText(), "Dẫn chuyện")
+
+        # Verify wheelEvent does NOT accidentally change StudioComboBox selection or scroll table_studio_roster
+        from PySide6.QtCore import Qt, QPointF
+        from PySide6.QtGui import QWheelEvent
+        for extra_id in range(4, 10):
+            self.wf.add_studio_roster_row(char_id=extra_id, speed=1.0, instruct="", save_config=False)
+        self.wf.table_studio_roster.scrollToTop()
+        initial_scroll = self.wf.table_studio_roster.verticalScrollBar().value()
+
+        ev = QWheelEvent(
+            QPointF(10, 10), QPointF(10, 10),
+            QPointF(0, -120).toPoint(), QPointF(0, -120).toPoint(),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
+        )
+        QApplication.sendEvent(cb_speed_0, ev)
+        QApplication.sendEvent(cb_inst_0, ev)
+        self.assertEqual(cb_speed_0.currentText(), "0.8x")
+        self.assertEqual(cb_inst_0.currentText(), "Dẫn chuyện")
+        self.assertFalse(self.wf.table_studio_roster.hasAutoScroll())
+
+        # Verify LiquidMessageBox instantiation across all 4 alert types + clean flat layout
+        from omnivoice.gui.styles import LiquidMessageBox, _StatusBadgeWidget
+        from PySide6.QtWidgets import QMessageBox, QFrame
+        for kind in ("information", "warning", "critical", "question"):
+            dlg = LiquidMessageBox(kind, "Test Title", "Test Message Body", parent=self.wf)
+            self.assertEqual(dlg.kind, kind)
+            self.assertIsNone(dlg.findChild(QFrame, "liquidMsgCard"))
+            self.assertIsNotNone(dlg.findChild(QFrame, "studioMsgFooter"))
+            self.assertIsNotNone(dlg.findChild(_StatusBadgeWidget))
+            dlg.close()
+        dlg_succ = LiquidMessageBox(
+            "information",
+            "🎉 Hoàn Thành · ENGLISH-SPEAK",
+            "[ENGLISH-SPEAK] Đã tạo âm thanh thành công!",
+            parent=self.wf,
+        )
+        self.assertEqual(dlg_succ.visual_kind, "success")
+        dlg_succ.close()
+        dlg_q = LiquidMessageBox("question", "Confirm", "Proceed?", parent=self.wf)
+        dlg_q._on_yes()
+        self.assertEqual(dlg_q.result_button, QMessageBox.Yes)
+
+    def test_split_and_merge_across_clone_srt_and_podcast_tabs(self):
+        import tempfile
+        import numpy as np
+        from omnivoice_desktop import SynthesisWorker, SrtSynthesisWorker, MultiSpeakerSynthesisWorker
+
+        # 1. Verify strict 1-of-2 mutual exclusion on Voice Clone, Voice SRT, and Multi-speaker
+        self.assertTrue(self.wf.chk_clone_merge.isChecked())
+        self.assertFalse(self.wf.chk_clone_split.isChecked())
+        # Checking split must automatically uncheck merge (never both checked)
+        self.wf.chk_clone_split.setChecked(True)
+        self.assertTrue(self.wf.chk_clone_split.isChecked())
+        self.assertFalse(self.wf.chk_clone_merge.isChecked())
+        self.assertTrue(self.wf.cb_clone_naming.isEnabled())
+        # Checking merge must automatically uncheck split
+        self.wf.chk_clone_merge.setChecked(True)
+        self.assertTrue(self.wf.chk_clone_merge.isChecked())
+        self.assertFalse(self.wf.chk_clone_split.isChecked())
+        self.assertFalse(self.wf.cb_clone_naming.isEnabled())
+        # Unchecking merge must automatically check split
+        self.wf.chk_clone_merge.setChecked(False)
+        self.assertTrue(self.wf.chk_clone_split.isChecked())
+        self.assertFalse(self.wf.chk_clone_merge.isChecked())
+
+        self.assertTrue(self.wf.chk_srt_merge.isChecked())
+        self.assertFalse(self.wf.chk_srt_split.isChecked())
+        self.wf.chk_srt_split.setChecked(True)
+        self.assertTrue(self.wf.chk_srt_split.isChecked())
+        self.assertFalse(self.wf.chk_srt_merge.isChecked())
+        self.assertTrue(self.wf.cb_srt_naming.isEnabled())
+
+        self.assertTrue(self.wf.chk_multi_merge.isChecked())
+        self.assertFalse(self.wf.chk_multi_split.isChecked())
+        self.wf.chk_multi_split.setChecked(True)
+        self.assertTrue(self.wf.chk_multi_split.isChecked())
+        self.assertFalse(self.wf.chk_multi_merge.isChecked())
+        self.assertTrue(self.wf.cb_multi_naming.isEnabled())
+
+        # Verify serialization round-trip (including clone_split_mode)
+        self.wf.cb_clone_split_mode.setCurrentIndex(1)
+        self.wf.cb_clone_naming.setCurrentIndex(1)
+        self.wf.cb_srt_naming.setCurrentIndex(1)
+        self.wf.cb_multi_naming.setCurrentIndex(1)
+        saved = self.wf.to_dict()
+        self.assertEqual(saved["clone_split_mode"], "line")
+        wf_restored = WorkflowWidget(workflow_id=9, workflow_name="Split Restore Test")
+        wf_restored.from_dict(saved)
+        self.assertFalse(wf_restored.chk_clone_merge.isChecked())
+        self.assertTrue(wf_restored.chk_clone_split.isChecked())
+        self.assertEqual(wf_restored.cb_clone_split_mode.currentData(), "line")
+        self.assertEqual(wf_restored.cb_clone_naming.currentIndex(), 1)
+        self.assertFalse(wf_restored.chk_srt_merge.isChecked())
+        self.assertTrue(wf_restored.chk_srt_split.isChecked())
+        self.assertEqual(wf_restored.cb_srt_naming.currentIndex(), 1)
+        self.assertFalse(wf_restored.chk_multi_merge.isChecked())
+        self.assertTrue(wf_restored.chk_multi_split.isChecked())
+        self.assertEqual(wf_restored.cb_multi_naming.currentIndex(), 1)
+
+        # Verify SynthesisWorker.parse_text_segments sentence vs line mode on multi-paragraph script
+        multi_para_script = "Câu một đoạn một. Câu hai đoạn một.\nCâu ba đoạn hai. Câu bốn đoạn hai."
+        self.assertEqual(
+            SynthesisWorker.parse_text_segments(multi_para_script, split_mode="sentence"),
+            ["Câu một đoạn một.", "Câu hai đoạn một.", "Câu ba đoạn hai.", "Câu bốn đoạn hai."],
+        )
+        self.assertEqual(
+            SynthesisWorker.parse_text_segments(multi_para_script, split_mode="line"),
+            ["Câu một đoạn một. Câu hai đoạn một.", "Câu ba đoạn hai. Câu bốn đoạn hai."],
+        )
+
+        # 2. Verify Workers in Split-Only and Split+Merge modes
+        class DummyUnifiedClient:
+            def generate(self, text, **kwargs):
+                sr = 24000
+                return np.zeros(int(0.1 * sr), dtype=np.int16), sr
+
+            def generate_studio_batch(self, items, voices_prompts, **kwargs):
+                sr = 24000
+                return [(np.zeros(int(0.1 * sr), dtype=np.float32), sr) for _ in items]
+
+            def generate_srt_batch(self, blocks, **kwargs):
+                sr = 24000
+                return [(np.zeros(int(0.1 * sr), dtype=np.float32), sr) for _ in blocks]
+
+        dummy_client = DummyUnifiedClient()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # A. Voice Clone Worker (Split-only mode, 3 lines)
+            clone_dir = os.path.join(tmp_dir, "clone_split")
+            w_clone = SynthesisWorker(
+                text="First clone sentence.\nSecond clone sentence.\nThird clone sentence.",
+                kwargs={"voice_clone_prompt": object()},
+                colab_client=dummy_client,
+                split_files=True,
+                merge_master=False,
+                output_dir=clone_dir,
+                naming_format="seq_name_turn",
+                voice_name="nu-1-en",
+            )
+            res_clone = {}
+            w_clone.finished.connect(lambda wav, sr, err: res_clone.update({"wav": wav, "sr": sr, "err": err}))
+            w_clone.run()
+            self.assertEqual(res_clone["err"], "")
+            self.assertEqual(len(res_clone["wav"]), 0)  # No master audio in split-only mode
+            self.assertEqual(len(w_clone.generated_files), 3)
+            self.assertTrue(os.path.basename(w_clone.generated_files[0]).startswith("001_nu-1-en_1.wav"))
+
+            # B. Voice SRT Worker (Split + Merge mode, 2 SRT blocks)
+            srt_dir = os.path.join(tmp_dir, "srt_split")
+            srt_sample = (
+                "1\n00:00:00,000 --> 00:00:01,000\nHello subtitle one.\n\n"
+                "2\n00:00:01,500 --> 00:00:02,500\nHello subtitle two.\n"
+            )
+            w_srt = SrtSynthesisWorker(
+                srt_text=srt_sample,
+                voice_clone_prompt=object(),
+                kwargs={},
+                colab_client=dummy_client,
+                split_files=True,
+                merge_master=True,
+                output_dir=srt_dir,
+                naming_format="name_turn",
+                voice_name="nam-1-en",
+            )
+            res_srt = {}
+            w_srt.finished.connect(lambda wav, sr, err: res_srt.update({"wav": wav, "sr": sr, "err": err}))
+            w_srt.run()
+            self.assertEqual(res_srt["err"], "")
+            self.assertGreater(len(res_srt["wav"]), 0)  # Master audio also generated
+            self.assertEqual(len(w_srt.generated_files), 2)
+            self.assertEqual(os.path.basename(w_srt.generated_files[0]), "nam-1-en_1.wav")
+            self.assertEqual(os.path.basename(w_srt.generated_files[1]), "nam-1-en_2.wav")
+
+            # C. Multi-speaker Podcast Worker (Split-only mode, 3 turns across 2 speakers)
+            pod_dir = os.path.join(tmp_dir, "pod_split")
+            import torch
+            p1_file = os.path.join(tmp_dir, "nu-2-en.pt")
+            p2_file = os.path.join(tmp_dir, "nam-2-en.pt")
+            torch.save({"dummy": 1}, p1_file)
+            torch.save({"dummy": 2}, p2_file)
+            w_pod = MultiSpeakerSynthesisWorker(
+                text="[Speaker 1] Welcome to the show.\n[Speaker 2] Thanks for having me.\n[Speaker 1] Let us begin.",
+                spk1_path=p1_file,
+                spk2_path=p2_file,
+                pause_duration=0.3,
+                kwargs={},
+                colab_client=dummy_client,
+                split_files=True,
+                merge_master=False,
+                output_dir=pod_dir,
+                naming_format="seq_name_turn",
+                spk1_name="nu-2-en",
+                spk2_name="nam-2-en",
+            )
+            res_pod = {}
+            w_pod.finished.connect(lambda wav, sr, err: res_pod.update({"wav": wav, "sr": sr, "err": err}))
+            w_pod.run()
+            self.assertEqual(res_pod["err"], "")
+            self.assertEqual(len(res_pod["wav"]), 0)
+            self.assertEqual(len(w_pod.generated_files), 3)
+            self.assertEqual(os.path.basename(w_pod.generated_files[0]), "001_nu-2-en_1.wav")
+            self.assertEqual(os.path.basename(w_pod.generated_files[1]), "002_nam-2-en_1.wav")
+            self.assertEqual(os.path.basename(w_pod.generated_files[2]), "003_nu-2-en_2.wav")
+
+    def test_studio_worker_batch_16_execution(self):
+        import tempfile
+        import numpy as np
+
+        class DummyBatchClient:
+            def __init__(self):
+                self.batch_calls = []
+
+            def generate_studio_batch(self, items, voices_prompts, **kwargs):
+                self.batch_calls.append(len(items))
+                sr = 24000
+                return [(np.zeros(int(0.1 * sr), dtype=np.float32), sr) for _ in items]
+
+        # Build a 36-line script across #1, #2, #3 (where #2 and #3 share the same voice name to test collision protection)
+        lines = []
+        for i in range(36):
+            spk = (i % 3) + 1
+            lines.append(f"#{spk} Dialogue line number {i + 1}.")
+        script_text = "\n".join(lines)
+
+        roster = [
+            {"id": 1, "name": "nu-1-en", "voice": "nu-1-en", "voice_path": "", "speed": 0.95, "instruct": ""},
+            {"id": 2, "name": "nam-1-en", "voice": "nam-1-en", "voice_path": "", "speed": 0.95, "instruct": "Vui tươi"},
+            {"id": 3, "name": "nam-1-en", "voice": "nam-1-en", "voice_path": "", "speed": 0.95, "instruct": "Dẫn chuyện"},
+        ]
+        client = DummyBatchClient()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            worker = MultiSpeakerStudioWorker(
+                text=script_text,
+                roster=roster,
+                output_dir=tmp_dir,
+                naming_format="name_turn",
+                merge_full=True,
+                pause_duration=0.2,
+                kwargs={},
+                colab_client=client,
+            )
+            results_holder = {}
+            worker.finished.connect(lambda files, master, err: results_holder.update({"files": files, "master": master, "err": err}))
+            worker.run()
+
+            self.assertEqual(results_holder.get("err"), "")
+            # 36 lines with studio_batch_size=32 -> should make exactly 2 batch calls: [32, 4]
+            self.assertEqual(client.batch_calls, [32, 4])
+            # All 36 files should have unique filenames without overwriting even though #2 and #3 share 'nam-1-en'
+            gen_files = results_holder.get("files", [])
+            self.assertEqual(len(gen_files), 36)
+            self.assertEqual(len(set(gen_files)), 36)
+            self.assertTrue(os.path.exists(results_holder.get("master", "")))
+
+    def test_create_voice_dialog_layout_and_fast_workflow_init(self):
+        from omnivoice.gui.dialogs.create_voice_dialog import CreateVoiceDialog
+        from omnivoice.gui.workflow_widget import WorkflowWidget
+
+        # 1. Verify lazy QMediaPlayer initialization on WorkflowWidget
+        wf = WorkflowWidget(99, "Fast_WF")
+        self.assertIsNone(wf.studio_player)
+        self.assertFalse(wf._is_initializing)
+        self.assertIsNotNone(wf._cached_voice_names)
+
+        # 2. Verify CreateVoiceDialog 3D Liquid Glass Pill Tab Navigation & MixVoice non-clipped layout
+        dlg = CreateVoiceDialog()
+        self.assertTrue(hasattr(dlg, "btn_subtab_std"))
+        self.assertTrue(hasattr(dlg, "btn_subtab_cross"))
+        self.assertTrue(hasattr(dlg, "btn_subtab_mix"))
+        self.assertFalse(dlg.subtabs.tabBar().isVisible())
+
+        dlg.switch_subtab(2)
+        self.assertEqual(dlg.subtabs.currentIndex(), 2)
+        self.assertTrue(dlg.btn_subtab_mix.isChecked())
+        self.assertFalse(dlg.btn_subtab_std.isChecked())
+        self.assertLessEqual(dlg.mix_widget.txt_calib_text.maximumHeight(), 85)
+        dlg.close()
+
+        # 3. Verify 6-voice and 10-voice Character Roster never clips #5, #6, or #10 at minimum window height (760px)
+        wf.resize(1260, 520)
+        wf.show()
+        wf.switch_tab(3)
+        for cid in range(4, 7):
+            wf.add_studio_roster_row(char_id=cid, voice="nu-1-en", speed=0.95, instruct="Nghiêm nghị")
+        QApplication.processEvents()
+
+        tbl = wf.table_studio_roster
+        roster_card = tbl.parentWidget()
+        self.assertEqual(tbl.rowCount(), 6)
+        # Table must NEVER overflow the bottom of roster_card
+        self.assertLessEqual(tbl.geometry().bottom(), roster_card.rect().bottom())
+
+        # Scroll to max bottom and verify Row #5 (index 4) and Row #6 (index 5) are 100% inside viewport
+        sb = tbl.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        QApplication.processEvents()
+
+        rect_row5 = tbl.visualRect(tbl.model().index(4, 1))
+        rect_row6 = tbl.visualRect(tbl.model().index(5, 1))
+        vp_h = tbl.viewport().height()
+        self.assertGreaterEqual(rect_row5.top(), 0)
+        self.assertLessEqual(rect_row5.bottom(), vp_h)
+        self.assertGreaterEqual(rect_row6.top(), 0)
+        self.assertLessEqual(rect_row6.bottom(), vp_h)
+        wf.close()
+
+        # 4. Verify ColabClient HTML 530/1033 error translation, dynamic port script, and bounded LiquidMessageBox
+        from omnivoice.utils.colab_client import ColabClient, load_colab_run_script, load_kaggle_run_script
+        from omnivoice.gui.styles import LiquidMessageBox
+
+        raw_cf_530 = (
+            "<!doctype html><!--[if lt IE 7]> <html class='no-js'> <![endif]-->"
+            "<head><title>Cloudflare Tunnel error | quiet-thank.trycloudflare.com | Cloudflare</title></head>"
+            "<script>(function(){var a={properties:{errorCode: 1033}};})();</script>"
+        )
+        clean_err = ColabClient.format_colab_http_error(530, raw_cf_530)
+        self.assertNotIn("<!doctype html", clean_err.lower())
+        self.assertNotIn("<script", clean_err.lower())
+        self.assertIn("530", clean_err)
+        self.assertIn("1033", clean_err)
+
+        self.assertIn("_find_available_port(8000)", load_colab_run_script())
+        self.assertIn("_find_available_port(8000)", load_kaggle_run_script())
+
+        msg_dlg = LiquidMessageBox("critical", "Lỗi kết nối", clean_err)
+        self.assertLessEqual(msg_dlg.maximumHeight(), 440)
+        msg_dlg.close()
+
+        # 5. Verify Vietnamese compound verb 'đã khép lại' is never split with a comma by chunk_text_punctuation
+        from omnivoice.utils.text import chunk_text_punctuation, _guide_vietnamese_prosody
+        sample_fb = (
+            "Kết quả đáng chú ý nhất của bản tin hôm nay là U17 Việt Nam đã khép lại hành trình tại World Cup sau trận thua Mali."
+        )
+        self.assertEqual(_guide_vietnamese_prosody(sample_fb), sample_fb)
+        chunks_fb = chunk_text_punctuation(sample_fb, chunk_len=300)
+        self.assertEqual(len(chunks_fb), 1)
+        self.assertIn("đã khép lại hành trình", chunks_fb[0])
+        self.assertNotIn("đã khép, lại", chunks_fb[0])
+
+        # Verify English multi-line sentences (e.g. 71 chars + 92 chars) are never merged into one chunk
+        en_morning = (
+            "Let us begin with the most dangerous thirty minutes of your entire day.\n"
+            "Because the way you enter the morning quietly decides who controls your mind until midnight."
+        )
+        en_chunks = chunk_text_punctuation(en_morning, chunk_len=300)
+        self.assertEqual(len(en_chunks), 2)
+        self.assertEqual(en_chunks[0], "Let us begin with the most dangerous thirty minutes of your entire day.")
+        self.assertEqual(en_chunks[1], "Because the way you enter the morning quietly decides who controls your mind until midnight.")
+
+        # 6. Verify Pro Studio Carbon Dark & Warm Daylight theme switcher, tokens, assets, and dialogs
+        from omnivoice.gui.styles import (
+            get_theme_stylesheet, get_theme_tokens, get_status_badge_stylesheet,
+            ensure_ui_assets, STUDIO_DARK_STYLE, STUDIO_LIGHT_STYLE
+        )
+        from omnivoice.gui.dialogs import (
+            AboutDialog, SettingsDialog, McpServerDialog, CreateVoiceDialog, PronunciationLexiconDialog
+        )
+        from omnivoice.gui.voice_library import VoiceLibraryDialog
+
+        ensure_ui_assets(force=True)
+        for fname in ("switch_off.png", "switch_off_light.png", "switch_on.png", "chevron_down.png", "chevron_down_light.png"):
+            self.assertTrue(os.path.exists(os.path.join("user_data", "omnivoice", "assets", fname)))
+
+        self.assertEqual(get_theme_stylesheet("dark"), STUDIO_DARK_STYLE)
+        dark_tok = get_theme_tokens()
+        self.assertFalse(dark_tok["is_light"])
+
+        self.assertEqual(get_theme_stylesheet("light"), STUDIO_LIGHT_STYLE)
+        light_tok = get_theme_tokens()
+        self.assertTrue(light_tok["is_light"])
+        self.assertEqual(light_tok["bg_window"], "#f1f5f9")
+        self.assertEqual(light_tok["surface"], "#ffffff")
+        self.assertIn("QTabBar::tab", STUDIO_LIGHT_STYLE)
+        self.assertIn("QDoubleSpinBox", STUDIO_LIGHT_STYLE)
+        self.assertIn("switch_off_light.png", STUDIO_LIGHT_STYLE)
+        self.assertIn("#f1f5f9", get_status_badge_stylesheet("disconnected"))
+
+        # Live refresh & dialog instantiation under Light Theme (zero dark background leakage)
+        self.wf.refresh_theme_styles()
+        self.assertIn("#f1f5f9", self.wf.lbl_colab_badge.styleSheet())
+        for dlg_cls, args in [
+            (AboutDialog, (self.wf,)),
+            (SettingsDialog, ({}, self.wf)),
+            (McpServerDialog, (self.wf,)),
+            (CreateVoiceDialog, (self.wf,)),
+            (PronunciationLexiconDialog, (self.wf,)),
+            (VoiceLibraryDialog, ("", None, self.wf)),
+        ]:
+            dlg = dlg_cls(*args)
+            dlg.close()
+
+        get_theme_stylesheet("dark")
+
+        # 7. Verify ColabClient DoH (DNS-over-HTTPS) resolution & urllib3 fallback hook
+        import socket
+        import urllib3.util.connection as u3_conn
+        from unittest.mock import patch, MagicMock
+        import omnivoice.utils.colab_client as cc_mod
+
+        test_host = "fresh-tunnel-test.trycloudflare.com"
+        ColabClient.invalidate_doh_cache(test_host)
+        mock_doh_resp = MagicMock()
+        mock_doh_resp.status_code = 200
+        mock_doh_resp.json.return_value = {
+            "Status": 0,
+            "Answer": [{"name": test_host, "type": 1, "TTL": 300, "data": "104.16.230.132"}],
+        }
+        with patch.object(cc_mod.requests, "get", return_value=mock_doh_resp) as m_get:
+            resolved_ip = ColabClient.resolve_host_via_doh(test_host)
+            self.assertEqual(resolved_ip, "104.16.230.132")
+            self.assertEqual(ColabClient.get_cached_doh_ip(test_host), "104.16.230.132")
+            # Cached lookup should not trigger another HTTP request
+            self.assertEqual(ColabClient.resolve_host_via_doh(test_host), "104.16.230.132")
+            self.assertEqual(m_get.call_count, 1)
+
+        # Verify urllib3 hook transparently retries via DoH IP on socket.gaierror
+        ColabClient.invalidate_doh_cache(test_host)
+        cc_mod._DOH_HOOK_INSTALLED = False
+        fake_sock = MagicMock()
+        seen_addrs = []
+
+        def _fake_orig_conn(address, *args, **kwargs):
+            seen_addrs.append(address)
+            if address[0] == test_host:
+                raise socket.gaierror(11001, "getaddrinfo failed")
+            return fake_sock
+
+        orig_ref = u3_conn.create_connection
+        try:
+            u3_conn.create_connection = _fake_orig_conn
+            cc_mod._ensure_doh_urllib3_hook()
+            with patch.object(cc_mod.requests, "get", return_value=mock_doh_resp):
+                sock = u3_conn.create_connection((test_host, 443))
+                self.assertIs(sock, fake_sock)
+                self.assertEqual(seen_addrs, [(test_host, 443), ("104.16.230.132", 443)])
+        finally:
+            u3_conn.create_connection = orig_ref
+            cc_mod._DOH_HOOK_INSTALLED = False
+            ColabClient.invalidate_doh_cache(test_host)
+
+        # 8. Verify Voice Clone clean prosody presets, defaults & workflow persistence
+        self.assertEqual(self.wf.slider_pos_temp.value(), 30)
+        self.assertEqual(self.wf.lbl_pos_temp.text(), "3.00")
+        self.assertEqual(self.wf.slider_class_temp.value(), 0)
+        self.assertEqual(self.wf.lbl_class_temp.text(), "0.00")
+        self.assertEqual(self.wf.slider_steps.value(), 32)
+        self.assertEqual(self.wf.slider_guidance.value(), 20)
+
+        idx_doc = self.wf.cb_prosody_preset.findData("documentary")
+        self.assertGreaterEqual(idx_doc, 0)
+        self.wf.cb_prosody_preset.setCurrentIndex(idx_doc)
+        self.assertEqual(self.wf.slider_pos_temp.value(), 16)
+        self.assertEqual(self.wf.slider_class_temp.value(), 0)
+        idx_sports = self.wf.cb_prosody_preset.findData("sports_news")
+        self.wf.cb_prosody_preset.setCurrentIndex(idx_sports)
+        self.assertEqual(self.wf.slider_pos_temp.value(), 30)
+        self.assertEqual(self.wf.slider_class_temp.value(), 0)
+        self.assertEqual(self.wf.slider_speed.value(), 105)
+
+        saved_dict = self.wf.to_dict()
+        self.assertEqual(saved_dict["pos_temp"], 3.0)
+        self.assertEqual(saved_dict["class_temp"], 0.0)
+        self.assertEqual(saved_dict["guidance"], 2.0)
+
+        # High-pitch metadata instruct must NOT be silently forced on Voice Clone when txt_instruct is empty
+        self.wf.txt_instruct.setText("")
+        import json as _json
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            with open(os.path.join(td, "test_v.json"), "w", encoding="utf-8") as jf:
+                _json.dump({"instruct": "high pitch"}, jf)
+            kw_clean = self.wf._build_clone_synthesis_kwargs(td, "test_v")
+            self.assertNotIn("instruct", kw_clean)
+
+            with open(os.path.join(td, "test_whisper.json"), "w", encoding="utf-8") as jf:
+                _json.dump({"instruct": "whisper"}, jf)
+            kw_whisper = self.wf._build_clone_synthesis_kwargs(td, "test_whisper")
+            self.assertEqual(kw_whisper.get("instruct"), "whisper")
+
+        # Auto language on Vietnamese text locks payload['language'] to 'Vietnamese', while English stays None
+        cc_lang = ColabClient("https://dummy.trycloudflare.com")
+        captured_payloads = []
+
+        def _post_capture(url, json=None, timeout=None):
+            captured_payloads.append((url, json))
+            r = MagicMock()
+            r.status_code = 200
+            if url.endswith("/submit_studio_batch"):
+                r.json.return_value = {"task_id": "t1"}
+            elif url.endswith("/task_clear/t1"):
+                r.json.return_value = {"ok": True}
+            else:
+                r.json.return_value = {"success": True, "results": [{"audio_base64": ""}], "sampling_rate": 24000}
+            return r
+
+        def _get_status(url, timeout=None):
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"status": "completed", "result": {"results": [{"audio_base64": ""}], "sampling_rate": 24000}}
+            return r
+
+        with patch.object(cc_mod.requests, "post", side_effect=_post_capture), \
+             patch.object(cc_mod.requests, "get", side_effect=_get_status):
+            cc_lang.generate_studio_batch(
+                [{"text": "Bản tin bóng đá hôm nay rất hấp dẫn.", "voice_key": "k1", "speed": 1.0}],
+                {},
+                language=None,
+            )
+            cc_lang.generate_studio_batch(
+                [{"text": "Welcome to today football news.", "voice_key": "k1", "speed": 1.0}],
+                {},
+                language=None,
+            )
+
+        submit_payloads = [p for u, p in captured_payloads if u.endswith("/submit_studio_batch")]
+        self.assertEqual(len(submit_payloads), 2)
+        self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
+        self.assertIsNone(submit_payloads[1]["language"])
+
+        # Colab & Kaggle run scripts use kjanh/KhanhTTS-OmniVoice, Vietnamese <=20-word sweet-spot chunking (108/115), mid_sil=380, 1.03x tight duration, and khanhtts-vn-v1 handshake
+        from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
+        colab_src = load_colab_run_script()
+        kaggle_src = load_kaggle_run_script()
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.07-khanhtts-vn-v1")
+        self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
+        self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn('"kjanh/KhanhTTS-OmniVoice"', colab_src)
+        self.assertIn('"kjanh/KhanhTTS-OmniVoice"', kaggle_src)
+        self.assertNotIn('"k2-fsa/OmniVoice"', colab_src)
+        self.assertNotIn('"k2-fsa/OmniVoice"', kaggle_src)
+        self.assertEqual(self.wf.cb_lang.currentText(), "Vietnamese")
+        self.assertIn("mid_sil=380", colab_src)
+        self.assertIn("mid_sil=380", kaggle_src)
+        self.assertIn("keep_mid_sil=180", colab_src)
+        self.assertIn("keep_mid_sil=180", kaggle_src)
+        self.assertIn("est_duration * 1.03", colab_src)
+        self.assertIn("est_duration * 1.03", kaggle_src)
+        self.assertIn("_qa_evaluate_clip", colab_src)
+        self.assertIn("_qa_evaluate_clip", kaggle_src)
+        self.assertIn('"qa_warnings"', colab_src)
+        self.assertIn('"qa_warnings"', kaggle_src)
+        self.assertNotIn("tighten_duration", colab_src)
+        self.assertNotIn("tighten_duration", kaggle_src)
+        self.assertIn("short_lim = 135 if _is_cjk_kr(norm_t) else (115 if is_vi_t else 190)", colab_src)
+        self.assertIn("short_lim = 135 if _is_cjk_kr(norm_t) else (115 if is_vi_t else 190)", kaggle_src)
+        self.assertIn("p_buf, f_out = 0.080, 0.012", colab_src)
+        self.assertIn("p_buf, f_out = 0.080, 0.012", kaggle_src)
+
+        # Verify Auto-QA UI toggle default & workflow persistence
+        self.assertTrue(self.wf.chk_auto_qa.isChecked())
+        self.wf.chk_auto_qa.setChecked(False)
+        saved_qa = self.wf.to_dict()
+        self.assertFalse(saved_qa["auto_qa"])
+        wf_qa = WorkflowWidget(workflow_id=12, workflow_name="QA Restore Test")
+        wf_qa.from_dict(saved_qa)
+        self.assertFalse(wf_qa.chk_auto_qa.isChecked())
+        self.wf.chk_auto_qa.setChecked(True)
+
+        # 9. Verify Voice Lab (Create Standard, Cross-lingual, Mix Voice) & SRT/Multi-speaker consistency
+        import torch
+        from omnivoice.models.config import VoiceClonePrompt
+        from omnivoice.utils.voice_utils import (
+            blend_prompts, filter_clone_metadata_instruct, VALID_OMNIVOICE_INSTRUCTS
+        )
+        from omnivoice.gui.dialogs.create_voice_dialog import CreateVoiceDialog, MixVoiceWidget
+
+        # blend_prompts never truncates mid-word and places dominant voice last
+        p_a = VoiceClonePrompt(ref_audio_tokens=torch.ones((8, 100), dtype=torch.long), ref_text="Câu mẫu giọng thứ nhất.", ref_rms=0.08)
+        p_b = VoiceClonePrompt(ref_audio_tokens=torch.zeros((8, 80), dtype=torch.long), ref_text="Câu mẫu giọng thứ hai.", ref_rms=0.12)
+        blended_eq = blend_prompts(p_a, p_b, ratio_a=0.5)
+        self.assertEqual(blended_eq.ref_text, "Câu mẫu giọng thứ hai. Câu mẫu giọng thứ nhất.")
+        self.assertEqual(blended_eq.ref_audio_tokens.shape[-1], 180)
+        blended_dom = blend_prompts(p_a, p_b, ratio_a=0.8)
+        self.assertEqual(blended_dom.ref_text, "Câu mẫu giọng thứ hai. Câu mẫu giọng thứ nhất. Câu mẫu giọng thứ nhất.")
+        self.assertEqual(blended_dom.ref_audio_tokens.shape[-1], 280)
+
+        # filter_clone_metadata_instruct blocks pitch/age/accent overrides, preserves non-pitch style like whisper
+        self.assertEqual(filter_clone_metadata_instruct("high pitch"), "")
+        self.assertEqual(filter_clone_metadata_instruct("moderate pitch, middle-aged"), "")
+        self.assertEqual(filter_clone_metadata_instruct("british accent"), "")
+        self.assertEqual(filter_clone_metadata_instruct("whisper"), "whisper")
+
+        # MixVoiceWidget INSTRUCT_OPTIONS has only supported OmniVoice instructs (no invalid 'calm')
+        for _lbl, inst_val in MixVoiceWidget.INSTRUCT_OPTIONS:
+            if inst_val:
+                self.assertIn(inst_val, VALID_OMNIVOICE_INSTRUCTS)
+
+        # CreateVoiceDialog defaults emotion style to 'pure'
+        dlg_cv = CreateVoiceDialog()
+        self.assertEqual(dlg_cv.cb_emotion_style.currentData(), "pure")
+        dlg_cv.close()
+
+        # SRT and Multi-speaker tabs default Pos Temp to 3.00 and Class Temp to 0.00 (clean k2-fsa default)
+        self.wf.ensure_tab_built(1)
+        self.wf.ensure_tab_built(2)
+        self.assertEqual(self.wf.slider_srt_pos_temp.value(), 30)
+        self.assertEqual(self.wf.slider_srt_class_temp.value(), 0)
+        self.assertEqual(self.wf.slider_multi_pos_temp.value(), 30)
+        self.assertEqual(self.wf.slider_multi_class_temp.value(), 0)
+
+        # 10. Verify progressive DNS retry in ColabClient.ping(), DoH rotation, and tunnel readiness probe
+        import requests as _req
+        rot_urls = []
+
+        def _fake_doh_rot(url, **kw):
+            rot_urls.append(url)
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"Answer": [{"type": 1, "TTL": 300, "data": "104.16.231.132"}]}
+            return r
+
+        ColabClient.invalidate_doh_cache("rot-test.trycloudflare.com")
+        with patch.object(cc_mod.requests, "get", side_effect=_fake_doh_rot):
+            ip_rot = ColabClient.resolve_host_via_doh("rot-test.trycloudflare.com", rotate_offset=2)
+        self.assertEqual(ip_rot, "104.16.231.132")
+        self.assertEqual(rot_urls, ["https://dns.google/resolve"])
+        ColabClient.invalidate_doh_cache("rot-test.trycloudflare.com")
+
+        ping_client = ColabClient("https://delayed-tunnel.trycloudflare.com")
+        ping_calls = {"n": 0}
+        sleep_calls = []
+
+        def _fake_ping_get(url, timeout=None):
+            ping_calls["n"] += 1
+            if ping_calls["n"] < 3:
+                raise _req.exceptions.ConnectionError("Failed to resolve 'delayed-tunnel.trycloudflare.com' ([Errno 11001] getaddrinfo failed)")
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"status": "ready"}
+            return r
+
+        with patch.object(cc_mod.requests, "get", side_effect=_fake_ping_get), \
+             patch.object(cc_mod.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+            res_ping = ping_client.ping(timeout=10)
+        self.assertEqual(res_ping, {"status": "ready"})
+        self.assertEqual(ping_calls["n"], 3)
+        self.assertEqual(sleep_calls, [1.5, 2.5])
+
+        self.assertIn("_wait_for_tunnel_ready", load_colab_run_script())
+        self.assertIn("_wait_for_tunnel_ready", load_kaggle_run_script())
+
+
+if __name__ == "__main__":
+    unittest.main()
