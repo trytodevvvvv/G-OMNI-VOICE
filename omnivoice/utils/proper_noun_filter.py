@@ -258,6 +258,16 @@ EUROPEAN_PROPER_NOUN_RESPELLING: Dict[str, str] = {
     "Norwich": "Norich",
     "Edinburgh": "Edinboro",
     "Crvena Zvezda": "Zvena Zvezda",
+    # --- Quốc gia & địa danh châu Âu hay bị kéo âm ---
+    "Belarus": "Belaroot",
+    "Ukraine": "Ukrayna",
+    "Azerbaijan": "Azerbayjan",
+    "Kazakhstan": "Kazakstan",
+    "Liechtenstein": "Likhtenshtayn",
+    "Luxembourg": "Luksemburg",
+    "Montenegro": "Montenaygro",
+    "Gibraltar": "Jibraltar",
+    "Reykjavik": "Raykyavik",
 }
 
 # ==============================================================================

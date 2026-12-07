@@ -63,14 +63,15 @@ def _estimate_token_syllable_weight(tok: str) -> float:
     if tok.isupper() and len(tok) >= 2:
         v_groups = len(re.findall(r"[aeiouy]+", low))
         if v_groups == 0:
-            return min(len(tok), 5) * 3.1
-        return max(1.5, v_groups + 0.5) * 3.1
+            return min(len(tok), 5) * 2.70
+        return max(1.4, v_groups + 0.4) * 2.70
 
     # Từ tiếng Việt không dấu (ngắn <= 4 ký tự và không chứa cụm phụ âm/kết thúc ngoại lai)
     if len(tok) <= 4 and not _EN_FOREIGN_HINT_RE.search(low):
         return 3.0 + len(tok) * 0.14
 
-    # Từ tiếng Anh / tên riêng châu Âu -> ước lượng theo số âm tiết (nhóm nguyên âm)
+    # Từ tiếng Anh / tên riêng châu Âu -> ước lượng theo số âm tiết (nhóm nguyên âm),
+    # siết 2.65 (thay vì 3.15) để không dư ~0.25s gây khựng ngay sau tên CLB/HLV
     core = low
     if len(core) > 3:
         if core.endswith(("gue", "que")):
@@ -78,7 +79,7 @@ def _estimate_token_syllable_weight(tok: str) -> float:
         elif core.endswith("e") and not core.endswith("le") and core[-2] not in "aeiouy":
             core = core[:-1]
     en_syl = max(1, len(re.findall(r"[aeiouy]+", core)))
-    return en_syl * 3.15
+    return en_syl * 2.65
 
 
 def calculate_vn_en_syllable_weight(text: str) -> float:
@@ -326,7 +327,9 @@ class RuleDurationEstimator:
             sent_parts = [p.strip() for p in re.split(r'[.!?…。！？]+(?=\s+|$)', target_text.strip()) if p.strip()]
             mid_sents = max(0, len(sent_parts) - 1)
             clause_cnt = sum(1 for c in target_text if c in ",;:—–、，；：")
-            estimated_duration += (mid_sents * 0.15) + (clause_cnt * 0.035) + 0.03
+            word_cnt = len(re.findall(r"[0-9A-Za-zÀ-ỹ]+", target_text))
+            end_pad = 0.0 if word_cnt <= 11 else 0.02
+            estimated_duration += (mid_sents * 0.15) + (clause_cnt * 0.03) + end_pad
 
         if low_threshold is not None and estimated_duration < low_threshold:
             alpha = 1.0 / boost_strength

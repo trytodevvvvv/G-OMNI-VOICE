@@ -501,7 +501,7 @@ def _calc_vn_en_syllable_weight(text: str) -> float:
             total += 3.0 + min(len(tok), 7) * 0.14
         elif tok.isupper() and len(tok) >= 2:
             v_g = len(re.findall(r"[aeiouy]+", tok.lower()))
-            total += (min(len(tok), 5) if v_g == 0 else max(1.5, v_g + 0.5)) * 3.1
+            total += (min(len(tok), 5) if v_g == 0 else max(1.4, v_g + 0.4)) * 2.70
         elif len(tok) <= 4 and not _DUR_EN_HINT_RE.search(tok.lower()):
             total += 3.0 + len(tok) * 0.14
         else:
@@ -511,7 +511,7 @@ def _calc_vn_en_syllable_weight(text: str) -> float:
                     core = core[:-2]
                 elif core.endswith("e") and not core.endswith("le") and core[-2] not in "aeiouy":
                     core = core[:-1]
-            total += max(1, len(re.findall(r"[aeiouy]+", core))) * 3.15
+            total += max(1, len(re.findall(r"[aeiouy]+", core))) * 2.65
     for ch in text:
         if ch in ",;:—–":
             total += 0.30
@@ -549,7 +549,9 @@ def _apply_model_patches(m_inst):
         if target_text:
             mid_sents = max(0, len(_split_into_sentences(target_text)) - 1)
             clause_cnt = sum(1 for c in target_text if c in ",;:—–")
-            est_duration += (mid_sents * 0.15) + (clause_cnt * 0.035) + 0.03
+            word_cnt = len(re.findall(r"[0-9A-Za-zÀ-ỹ]+", target_text))
+            end_pad = 0.0 if word_cnt <= 11 else 0.02
+            est_duration += (mid_sents * 0.15) + (clause_cnt * 0.03) + end_pad
         return est_duration
 
     m_inst.duration_estimator.estimate_duration = _est_dur
@@ -640,7 +642,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.07-gomnivoice-vn-en-v3"
+SERVER_BUILD_VERSION = "2026.12.07-gomnivoice-vn-en-v4"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1022,8 +1024,8 @@ _QA_PROPER_ALIASES = {
     "dortmund": ("dortmund", "dotmund", "dortmun", "docmun"),
     "milan": ("milan", "mi lan"),
     "tottenham": ("tottenham", "totenham", "tót ten ham"),
-    "gtech": ("gtech", "g-tech", "g tech", "gi tech"),
-    "derby": ("derby", "daby", "đơ bi", "đơ-bi"),
+    "gtech": ("gtech", "g-tech", "g tech", "gi tech", "ghi tech", "ghitech", "gitec", "gitek", "chi tech", "di tech"),
+    "derby": ("derby", "daby", "dabi", "dac bi", "dacbi", "dap bi", "dapbi", "dep bi", "depbi", "đơ bi", "đơ-bi", "đáp bi", "đép bi"),
 }
 _QA_DRAW_SCORE_MAP = {
     "không": ("không", "0"),
@@ -1127,6 +1129,25 @@ def _qa_score_asr(expected_text: str, asr_text: str) -> dict:
     if stutters:
         reasons.append(f"stutter_repeat({','.join(stutters[:2])})")
         penalty += 0.38
+    else:
+        # Bắt lỗi lặp âm đầu gần giống không có trong kịch bản (vd: 'quả bỏ bom' khi kịch bản chỉ có 'quả bom')
+        exp_token_set = set(exp_tokens)
+        exp_plain_set = {_qa_strip_accents(w) for w in exp_tokens}
+        for i in range(1, len(asr_tokens)):
+            w_prev, w_cur = asr_tokens[i - 1], asr_tokens[i]
+            p_prev, p_cur = _qa_strip_accents(w_prev), _qa_strip_accents(w_cur)
+            if (
+                2 <= len(p_prev) <= 4
+                and len(p_cur) >= 2
+                and p_prev[0] == p_cur[0]
+                and p_prev[:2] == p_cur[:2]
+                and w_prev not in exp_token_set
+                and p_prev not in exp_plain_set
+                and (w_cur in exp_token_set or p_cur in exp_plain_set)
+            ):
+                reasons.append(f"near_stutter({w_prev}_{w_cur})")
+                penalty += 0.36
+                break
     if re.search(r"\bphẩy\b", exp_lower) and not re.search(r"\bphẩy\b|\d+[.,]\d+", asr_lower):
         reasons.append("missing_decimal_phay")
         penalty += 0.35
@@ -1209,14 +1230,62 @@ def _qa_transcribe_clip(audio: np.ndarray, sr: int, is_vi: bool) -> Optional[str
     except Exception:
         return None
 
-def _qa_evaluate_clip(audio: np.ndarray, sr: int, expected_text: str, use_asr: bool = True, is_vi: bool = True) -> dict:
+def _qa_transcribe_batch(audios: list, sr: int, is_vi_flags: list, texts: list) -> list:
+    """Chạy Whisper ASR theo GPU Batch (nhanh gấp 3-4x và triệt tiêu cảnh báo sequential pipeline)."""
+    n = len(audios)
+    results = [None] * n
+    asr_pipe = getattr(model, "_asr_pipe", None)
+    if asr_pipe is None or n == 0:
+        return results
+    vi_indices = []
+    vi_inputs = []
+    for idx in range(n):
+        if not is_vi_flags[idx] or len((texts[idx] or "").strip()) < 12:
+            continue
+        aud = audios[idx]
+        if aud is None:
+            continue
+        arr = np.squeeze(aud)
+        if arr.ndim > 1:
+            arr = np.mean(arr, axis=0)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.size < int(0.25 * sr):
+            continue
+        vi_indices.append(idx)
+        vi_inputs.append({"array": arr, "sampling_rate": sr})
+    if not vi_inputs:
+        return results
+    try:
+        try:
+            outs = asr_pipe(vi_inputs, batch_size=min(16, len(vi_inputs)), generate_kwargs={"language": "vietnamese"})
+        except TypeError:
+            outs = asr_pipe(vi_inputs, batch_size=min(16, len(vi_inputs)))
+        if isinstance(outs, dict):
+            outs = [outs]
+        for idx, o in zip(vi_indices, outs):
+            results[idx] = str((o or {}).get("text", "")).strip()
+        return results
+    except Exception:
+        for idx in vi_indices:
+            results[idx] = _qa_transcribe_clip(audios[idx], sr, is_vi=True)
+        return results
+
+def _qa_evaluate_clip(
+    audio: np.ndarray,
+    sr: int,
+    expected_text: str,
+    use_asr: bool = True,
+    is_vi: bool = True,
+    precomputed_asr: Optional[str] = None,
+) -> dict:
     l1 = _qa_detect_silence_glitches(audio, sr, expected_text)
     reasons = [l1["reason"]] if (not l1["passed"] and l1["reason"]) else []
     total_penalty = float(l1["penalty"])
     vn_recall = 1.0
-    asr_txt = None
+    asr_txt = precomputed_asr
     if use_asr and is_vi and len((expected_text or "").strip()) >= 12:
-        asr_txt = _qa_transcribe_clip(audio, sr, is_vi=True)
+        if asr_txt is None:
+            asr_txt = _qa_transcribe_clip(audio, sr, is_vi=True)
         if asr_txt is not None:
             l2 = _qa_score_asr(expected_text, asr_txt)
             vn_recall = float(l2["vn_recall"])
@@ -1253,9 +1322,10 @@ def _qa_retry_speed_for_reasons(base_speed: float, reasons: list, retry_round: i
 
 def _smooth_mid_phrase_glitches(audio: np.ndarray, sr: int, text: str) -> np.ndarray:
     """
-    Nén mượt các khoảng khựng/hụt hơi bất thường ở giữa câu theo đúng dấu câu thực tế của kịch bản:
-    - Câu KHÔNG có dấu phẩy/chấm giữa câu: nén khoảng lặng >= 190ms về ~55ms (giữ 32ms mỗi mép + crossfade 10ms).
-    - Câu CÓ dấu phẩy: giữ nhịp thở tự nhiên ở dấu phẩy, chỉ nén khoảng lặng quá dài >= 290ms về ~125ms.
+    Nén mượt các khoảng khựng/hụt hơi bất thường ở giữa câu theo ĐÚNG VỊ TRÍ DẤU CÂU thực tế (v4):
+    - Ánh xạ từng vị trí dấu phẩy/chấm nội bộ trong câu sang tỷ lệ trục thời gian audio.
+    - Khoảng lặng nằm NGOÀI mọi vùng dấu câu (khựng sau tên CLB/HLV, cắt đôi cụm từ): nén mọi khoảng >= 180ms về ~44ms.
+    - Khoảng lặng nằm ĐÚNG vùng có dấu phẩy/chấm: giữ trọn nhịp thở tự nhiên, chỉ nén nếu quá dài >= 300ms về ~130ms.
     """
     if audio is None or audio.size == 0 or sr <= 0:
         return audio
@@ -1278,28 +1348,34 @@ def _smooth_mid_phrase_glitches(audio: np.ndarray, sr: int, text: str) -> np.nda
     if active_idx.size < 8:
         return audio
     span_start, span_end = int(active_idx[0]), int(active_idx[-1])
+    span_len = max(1, span_end - span_start)
     clean_t = (text or "").strip()
-    sent_parts = [p.strip() for p in re.split(r"[.!?…。！？]+(?=\s+|$)", clean_t) if p.strip()]
-    mid_sents = max(0, len(sent_parts) - 1)
-    clause_cnt = sum(1 for c in clean_t if c in ",;:—–、，；：")
-    if mid_sents == 0 and clause_cnt == 0:
-        min_gap_frames = 19
-        keep_side_samples = int(0.032 * sr)
-    elif mid_sents == 0:
-        min_gap_frames = 29
-        keep_side_samples = int(0.068 * sr)
-    else:
-        min_gap_frames = 38
-        keep_side_samples = int(0.095 * sr)
+    t_len = max(1, len(clean_t))
+    punct_ratios = []
+    for p_idx, ch in enumerate(clean_t[:-1]):
+        if ch in ",;:—–、，；：.!?…。！？":
+            if ch == "," and p_idx > 0 and clean_t[p_idx - 1].isdigit() and clean_t[p_idx + 1].isdigit():
+                continue
+            punct_ratios.append((p_idx / float(t_len), ch in ".!?…。！？"))
     cuts = []
     st = None
     for i in range(span_start, span_end + 1):
         if is_sil[i] and st is None:
             st = i
         elif not is_sil[i] and st is not None:
-            if (i - st) >= min_gap_frames:
-                s_samp = st * hop + keep_side_samples
-                e_samp = i * hop - keep_side_samples
+            gap_frames = i - st
+            gap_rel = ((st + i) * 0.5 - span_start) / float(span_len)
+            near_sent = any(is_s and abs(gap_rel - r) <= 0.14 for r, is_s in punct_ratios)
+            near_comma = any((not is_s) and abs(gap_rel - r) <= 0.14 for r, is_s in punct_ratios)
+            if near_sent:
+                min_f, keep_s = 38, int(0.095 * sr)
+            elif near_comma:
+                min_f, keep_s = 30, int(0.065 * sr)
+            else:
+                min_f, keep_s = 18, int(0.027 * sr)
+            if gap_frames >= min_f:
+                s_samp = st * hop + keep_s
+                e_samp = i * hop - keep_s
                 if e_samp > s_samp + int(0.020 * sr):
                     cuts.append((s_samp, e_samp))
             st = None
@@ -2000,11 +2076,16 @@ def _execute_studio_batch(req: StudioBatchRequest):
                 best_scores = {}
                 best_reasons = {}
                 failed_queue = []
-                for u_info in flat_units:
+                init_auds = [item_chunk_audios[u["orig_idx"]][u["sub_idx"]] for u in flat_units]
+                init_texts = [u["text"] for u in flat_units]
+                init_is_vi = [
+                    bool(_QA_VN_DIACRITIC_RE.search(t)) or (str(_resolve_request_language(req.language) or "").lower() in ("vietnamese", "vi"))
+                    for t in init_texts
+                ]
+                init_asrs = _qa_transcribe_batch(init_auds, sr_qa, init_is_vi, init_texts)
+                for u_info, raw_aud, is_vi_u, asr_u in zip(flat_units, init_auds, init_is_vi, init_asrs):
                     oi, si = u_info["orig_idx"], u_info["sub_idx"]
-                    raw_aud = item_chunk_audios[oi][si]
-                    is_vi_u = bool(_QA_VN_DIACRITIC_RE.search(u_info["text"])) or (str(_resolve_request_language(req.language) or "").lower() in ("vietnamese", "vi"))
-                    qa_res = _qa_evaluate_clip(raw_aud, sr_qa, u_info["text"], use_asr=True, is_vi=is_vi_u)
+                    qa_res = _qa_evaluate_clip(raw_aud, sr_qa, u_info["text"], use_asr=True, is_vi=is_vi_u, precomputed_asr=asr_u)
                     best_scores[(oi, si)] = qa_res["score"]
                     best_reasons[(oi, si)] = list(qa_res.get("reasons", []))
                     if not qa_res["passed"]:
@@ -2044,9 +2125,15 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         sub_meta = failed_queue[b_s : b_s + studio_batch_size]
                         with GPU_LOCKS[0]:
                             retried_auds = _generate_studio_safe(sub_r, MODELS[0], cfg_override=retry_cfg)
-                        for (u_orig, _prev_qa, is_vi_u), new_aud in zip(sub_meta, retried_auds):
+                        retried_asrs = _qa_transcribe_batch(
+                            retried_auds,
+                            sr_qa,
+                            [m[2] for m in sub_meta],
+                            [m[0]["text"] for m in sub_meta],
+                        )
+                        for (u_orig, _prev_qa, is_vi_u), new_aud, new_asr in zip(sub_meta, retried_auds, retried_asrs):
                             oi, si = u_orig["orig_idx"], u_orig["sub_idx"]
-                            new_qa = _qa_evaluate_clip(new_aud, sr_qa, u_orig["text"], use_asr=True, is_vi=is_vi_u)
+                            new_qa = _qa_evaluate_clip(new_aud, sr_qa, u_orig["text"], use_asr=True, is_vi=is_vi_u, precomputed_asr=new_asr)
                             if new_qa["score"] > best_scores.get((oi, si), -1.0):
                                 item_chunk_audios[oi][si] = new_aud
                                 best_scores[(oi, si)] = new_qa["score"]

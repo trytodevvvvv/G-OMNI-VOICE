@@ -25,7 +25,7 @@ from omnivoice.gui.styles import (
     APP_STYLE, ensure_ui_assets, apply_elevated_shadow, apply_neon_button_glow,
     get_theme_tokens, get_status_badge_stylesheet
 )
-from omnivoice.gui.dialogs import AboutDialog, SettingsDialog, McpServerDialog, CreateVoiceDialog
+from omnivoice.gui.dialogs import AboutDialog, SettingsDialog, McpServerDialog, CreateVoiceDialog, QAReviewDialog
 from omnivoice.gui.voice_library import VoiceLibraryDialog
 from omnivoice.utils.colab_client import (
     ColabClient, load_colab_run_script, COLAB_RUN_SCRIPT,
@@ -423,11 +423,22 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         
         self.lbl_elapsed = QLabel("Elapsed: 00:00")
         self.lbl_elapsed.setProperty("pill", "true")
-        
+
+        self.btn_qa_review = QPushButton("🛡️ Duyệt Câu Lỗi (QA)")
+        self.btn_qa_review.setProperty("class", "btnSecondary")
+        self.btn_qa_review.setToolTip("Mở bảng nghe thử & tạo lại riêng từng câu trong ~2 giây mà không cần gen lại cả tập")
+        self.btn_qa_review.setEnabled(False)
+        self.btn_qa_review.clicked.connect(self.open_qa_review_dialog)
+        self._last_generated_records = []
+        self._last_synth_kwargs = {}
+        self._last_synced_srt_path = ""
+        self._last_pause_sec = 0.0
+
         grid.addWidget(self.lbl_overall, 0, 0)
         grid.addWidget(self.progress_overall, 0, 1)
         grid.addWidget(self.lbl_overall_val, 0, 2)
         grid.addWidget(self.lbl_elapsed, 0, 3)
+        grid.addWidget(self.btn_qa_review, 0, 4)
         grid.setColumnStretch(1, 1)
         
         status_layout.addLayout(grid)
@@ -1126,6 +1137,20 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.lbl_overall_val.setText(f"{percent}%")
         self.status_updated.emit(self.workflow_id, "running", f"{percent}%")
 
+    def open_qa_review_dialog(self, checked: bool = False):
+        if not self._last_generated_records:
+            QMessageBox.information(self, "Duyệt Câu (QA)", "Chưa có danh sách câu tách lẻ nào trong phiên hiện tại.")
+            return
+        dlg = QAReviewDialog(
+            records=self._last_generated_records,
+            colab_client=self.colab_client,
+            synth_kwargs=self._last_synth_kwargs,
+            synced_srt_path=self._last_synced_srt_path,
+            pause_sec=self._last_pause_sec,
+            parent=self.window(),
+        )
+        dlg.exec()
+
     def on_synth_finished(self, waveform, sr, error):
         self.elapsed_timer.stop()
         self.set_controls_enabled(True)
@@ -1142,7 +1167,27 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                 QMessageBox.critical(self.window(), f"❌ Thất Bại · {self.workflow_name}", f"[{self.workflow_name}] Gặp lỗi khi tạo giọng:\n{error}")
         else:
             gen_files = getattr(self.synth_worker, "generated_files", []) if hasattr(self, "synth_worker") else []
+            gen_records = getattr(self.synth_worker, "generated_records", []) if hasattr(self, "synth_worker") else []
+            synced_srt = getattr(self.synth_worker, "synced_srt_path", "") if hasattr(self, "synth_worker") else ""
             qa_warnings = getattr(self.synth_worker, "qa_warnings", []) if hasattr(self, "synth_worker") else []
+            if gen_records:
+                self._last_generated_records = list(gen_records)
+                self._last_synth_kwargs = dict(getattr(self.synth_worker, "kwargs", {}) or {})
+                self._last_synced_srt_path = synced_srt
+                self._last_pause_sec = float(getattr(self.synth_worker, "pause_duration", 0.0) or 0.0)
+                if hasattr(self, "btn_qa_review"):
+                    self.btn_qa_review.setEnabled(True)
+                    if qa_warnings:
+                        self.btn_qa_review.setText(f"🛡️ Sửa {len(qa_warnings)} Câu QA")
+                        self.btn_qa_review.setStyleSheet(
+                            "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
+                            "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
+                        )
+                    else:
+                        self.btn_qa_review.setText(f"🛡️ Duyệt {len(gen_records)} Câu")
+                        self.btn_qa_review.setStyleSheet("")
+            if synced_srt:
+                self.log(f"📝 [SRT] Đã tự động xuất phụ đề khớp từng mili-giây: {os.path.basename(synced_srt)}")
             qa_summary_note = ""
             if qa_warnings:
                 warn_items_str = ", ".join(
@@ -1151,10 +1196,13 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                 )
                 if len(qa_warnings) > 10:
                     warn_items_str += f", ... (+{len(qa_warnings) - 10} câu)"
-                self.log(f"⚠️ [Auto-QA] Còn {len(qa_warnings)} câu chưa đạt tuyệt đối (nên nghe kiểm tra lại): {warn_items_str}")
-                qa_summary_note = f"\n\n⚠️ Auto-QA gợi ý nghe lại {len(qa_warnings)} câu:\n{warn_items_str}"
+                self.log(f"⚠️ [Auto-QA] Còn {len(qa_warnings)} câu chưa đạt tuyệt đối (bấm '🛡️ Sửa Câu QA' để nghe & gen lại riêng): {warn_items_str}")
+                qa_summary_note = (
+                    f"\n\n⚠️ Auto-QA gợi ý nghe lại {len(qa_warnings)} câu:\n{warn_items_str}\n"
+                    "👉 Bấm nút '🛡️ Sửa Câu QA' ở góc dưới phải để nghe & tạo lại riêng từng câu trong 2 giây!"
+                )
             elif gen_files and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
-                self.log(f"🛡️ [Auto-QA] 100% ({len(gen_files)}/{len(gen_files)}) câu đã vượt qua kiểm duyệt sạch!")
+                self.log(f"🛡️ [Auto-QA] 100% ({len(gen_files)}/{len(gen_files)}) câu đã vượt qua kiểm duyệt sạch & chuẩn hóa -14 LUFS!")
             out_folder = self.txt_output_wav.text().strip() or self.default_output_dir
             try:
                 os.makedirs(out_folder, exist_ok=True)

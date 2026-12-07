@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 from omnivoice.utils.text import _split_into_sentences
 from omnivoice.utils.voice_utils import sanitize_instruct_input
 from omnivoice.utils.colab_client import get_colab_batch_size
+from omnivoice.utils.audio_mastering import apply_youtube_broadcast_mastering, write_synchronized_srt
 
 
 class SynthesisWorker(QThread):
@@ -46,6 +47,8 @@ class SynthesisWorker(QThread):
         self.pause_duration = float(pause_duration)
         self.split_mode = split_mode if split_mode in ("sentence", "line") else "sentence"
         self.generated_files = []
+        self.generated_records = []
+        self.synced_srt_path = ""
         self.qa_warnings = []
         self._is_running = True
 
@@ -107,7 +110,9 @@ class SynthesisWorker(QThread):
                     self.progress.emit(overall_p, "Downloading", msg)
 
                 waveform, sr = self.colab_client.generate(self.text, progress_callback=dl_cb, **self.kwargs)
-                self.progress.emit(98, "Finalizing", "Hoàn tất giải mã âm thanh...")
+                if len(waveform) > 0 and sr > 0:
+                    waveform = apply_youtube_broadcast_mastering(waveform, sr, target_lufs=-14.0)
+                self.progress.emit(98, "Finalizing", "Hoàn tất giải mã & chuẩn hóa âm thanh (-14 LUFS)...")
                 self.finished.emit(waveform, sr, "")
                 return
 
@@ -150,6 +155,7 @@ class SynthesisWorker(QThread):
                     f'[Colab GPU · Batch {len(batch_segs)}] Câu {b_start + 1}..{b_end}/{total_segments}: "{first_prev}"'
                 )
 
+                qa_by_seq = {}
                 if hasattr(self.colab_client, "generate_studio_batch") and prompt_obj is not None:
                     batch_items = [
                         {
@@ -167,11 +173,13 @@ class SynthesisWorker(QThread):
                     for w_item in batch_qa_warns:
                         rel_idx = int(w_item.get("index", 0))
                         global_seq_w = b_start + rel_idx + 1
-                        self.qa_warnings.append({
+                        w_entry = {
                             "seq": global_seq_w,
                             "score": float(w_item.get("score", 0.0)),
                             "reasons": list(w_item.get("reasons", []) or []),
-                        })
+                        }
+                        self.qa_warnings.append(w_entry)
+                        qa_by_seq[global_seq_w] = w_entry
                 else:
                     batch_outputs = []
                     for seg_text in batch_segs:
@@ -187,17 +195,21 @@ class SynthesisWorker(QThread):
 
                     idx = b_start + offset
                     global_seq = idx + 1
+                    seg_text_orig = batch_segs[offset] if offset < len(batch_segs) else ""
                     if sr:
                         sampling_rate = sr
                     if len(audio_np.shape) > 1:
                         audio_np = audio_np.squeeze()
                     if audio_np.dtype == np.int16:
                         audio_float = audio_np.astype(np.float32) / 32768.0
-                        audio_save = audio_np
                     else:
                         audio_float = audio_np.astype(np.float32)
-                        audio_save = np.clip(audio_float * 32767, -32768, 32767).astype(np.int16)
 
+                    if audio_float.size > 0 and sampling_rate > 0:
+                        audio_float = apply_youtube_broadcast_mastering(audio_float, sampling_rate, target_lufs=-14.0)
+                    audio_save = np.clip(audio_float * 32767.0, -32768, 32767).astype(np.int16)
+
+                    file_path = ""
                     if self.output_dir:
                         if self.naming_format == "seq_name_turn":
                             filename = f"{global_seq:03d}_{clean_name}_{global_seq}.wav"
@@ -208,12 +220,33 @@ class SynthesisWorker(QThread):
                         self.generated_files.append(file_path)
                         self.segment_done.emit(global_seq, file_path)
 
+                    qa_info = qa_by_seq.get(global_seq)
+                    self.generated_records.append({
+                        "seq": global_seq,
+                        "text": seg_text_orig,
+                        "path": file_path,
+                        "duration": round(float(audio_float.size) / float(sampling_rate), 4) if sampling_rate > 0 else 0.0,
+                        "qa_score": float(qa_info["score"]) if qa_info else 1.0,
+                        "qa_reasons": list(qa_info["reasons"]) if qa_info else [],
+                    })
+
                     if self.merge_master:
                         audio_pieces.append(audio_float)
                         if idx < total_segments - 1 and self.pause_duration > 0:
                             silence_samples = int(self.pause_duration * sampling_rate)
                             if silence_samples > 0:
                                 audio_pieces.append(np.zeros(silence_samples, dtype=np.float32))
+
+            if self.output_dir and self.generated_records:
+                try:
+                    srt_out = os.path.join(self.output_dir, "subtitles_synced.srt")
+                    self.synced_srt_path = write_synchronized_srt(
+                        self.generated_records,
+                        srt_out,
+                        pause_sec=(self.pause_duration if self.merge_master else 0.0),
+                    )
+                except Exception as srt_err:
+                    logging.warning(f"Failed to write synced SRT: {srt_err}")
 
             if self.merge_master and audio_pieces:
                 self.progress.emit(95, "Stitching Audio", "Đang ghép nối toàn bộ các câu thành file Master...")
