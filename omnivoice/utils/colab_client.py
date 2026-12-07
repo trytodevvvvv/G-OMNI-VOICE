@@ -897,28 +897,166 @@ class ColabClient:
             return False
 
 
-def get_saved_hf_token() -> str:
-    """Đọc Hugging Face Access Token từ user_data/omnivoice/config.json (hoặc biến môi trường HF_TOKEN)."""
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    cfg_path = os.path.join(base_dir, "user_data", "omnivoice", "config.json")
+DEFAULT_HF_REPO_ID = "g-group-ai-lab/g-omnivoice"
+
+
+def _resolve_project_root(base_dir: str = None) -> str:
+    if base_dir:
+        return os.path.abspath(base_dir)
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def get_app_config_path(base_dir: str = None) -> str:
+    return os.path.join(_resolve_project_root(base_dir), "user_data", "omnivoice", "config.json")
+
+
+def _read_app_config_dict(base_dir: str = None) -> dict:
+    cfg_path = get_app_config_path(base_dir)
     if os.path.exists(cfg_path):
         try:
             with open(cfg_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    tok = str(data.get("hf_token", "") or "").strip()
-                    if tok:
-                        return tok
+                    return data
         except Exception:
             pass
+    return {}
+
+
+def mask_hf_token(token: str) -> str:
+    tok = (token or "").strip()
+    if not tok:
+        return ""
+    if len(tok) >= 12:
+        return f"{tok[:6]}...{tok[-4:]}"
+    if len(tok) >= 6:
+        return f"{tok[:3]}...{tok[-2:]}"
+    return "***"
+
+
+def sync_hf_token_env(token: str) -> None:
+    tok = (token or "").strip()
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+    else:
+        os.environ.pop("HF_TOKEN", None)
+        os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+
+
+def get_saved_hf_token(base_dir: str = None) -> str:
+    """Đọc Hugging Face Access Token từ user_data/omnivoice/config.json (hoặc biến môi trường HF_TOKEN)."""
+    data = _read_app_config_dict(base_dir)
+    tok = str(data.get("hf_token", "") or "").strip()
+    if tok:
+        return tok
     return str(os.environ.get("HF_TOKEN", "") or "").strip()
 
 
-def inject_hf_token_into_script(script_text: str, hf_token: str = "") -> str:
+def get_auto_inject_hf_token(base_dir: str = None) -> bool:
+    """Kiểm tra tùy chọn tự động nhúng HF Access Key khi bấm Copy Colab / Copy Kaggle (mặc định True)."""
+    data = _read_app_config_dict(base_dir)
+    return bool(data.get("auto_inject_hf_token", True))
+
+
+def verify_hf_token(token: str, repo_id: str = DEFAULT_HF_REPO_ID, timeout: int = 10) -> dict:
+    """
+    Xác thực sống Hugging Face Access Token và kiểm tra quyền tải gated repo G-OmniVoice:
+    - status == 'ok': Key hợp lệ & đã có quyền truy cập repo model.
+    - status == 'gated': Key hợp lệ nhưng tài khoản chưa bấm Agree trên trang model.
+    - status == 'invalid': Key sai định dạng, hết hạn hoặc bị thu hồi.
+    - status == 'network_error': Không kết nối được Hugging Face API.
+    """
+    tok = (token or "").strip()
+    if not tok:
+        return {
+            "valid": False,
+            "repo_access": False,
+            "username": "",
+            "status": "invalid",
+            "message": "Chưa nhập Hugging Face Access Key.",
+        }
+    headers = {"Authorization": f"Bearer {tok}"}
+    try:
+        who_resp = requests.get("https://huggingface.co/api/whoami-v2", headers=headers, timeout=timeout)
+    except Exception as exc:
+        return {
+            "valid": False,
+            "repo_access": False,
+            "username": "",
+            "status": "network_error",
+            "message": f"Không kết nối được Hugging Face: {exc}",
+        }
+
+    if who_resp.status_code in (401, 403):
+        return {
+            "valid": False,
+            "repo_access": False,
+            "username": "",
+            "status": "invalid",
+            "message": "Access Key không hợp lệ hoặc đã bị thu hồi (HTTP 401).",
+        }
+    if who_resp.status_code != 200:
+        return {
+            "valid": False,
+            "repo_access": False,
+            "username": "",
+            "status": "network_error",
+            "message": f"Hugging Face trả về mã lỗi HTTP {who_resp.status_code}.",
+        }
+
+    try:
+        who_data = who_resp.json() or {}
+    except Exception:
+        who_data = {}
+    username = str(who_data.get("name") or who_data.get("fullname") or "HF User").strip()
+
+    try:
+        repo_resp = requests.get(
+            f"https://huggingface.co/api/models/{repo_id}/tree/main",
+            params={"limit": 1},
+            headers=headers,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return {
+            "valid": True,
+            "repo_access": False,
+            "username": username,
+            "status": "network_error",
+            "message": f"Key hợp lệ (@{username}), nhưng không kiểm tra được quyền repo: {exc}",
+        }
+
+    if repo_resp.status_code == 200:
+        return {
+            "valid": True,
+            "repo_access": True,
+            "username": username,
+            "status": "ok",
+            "message": f"Hợp lệ · @{username} · Đã có quyền tải {repo_id}",
+        }
+    if repo_resp.status_code in (401, 403):
+        return {
+            "valid": True,
+            "repo_access": False,
+            "username": username,
+            "status": "gated",
+            "message": f"Key đúng (@{username}) nhưng chưa bấm 'Agree' trên trang {repo_id}.",
+        }
+    return {
+        "valid": True,
+        "repo_access": False,
+        "username": username,
+        "status": "network_error",
+        "message": f"Key đúng (@{username}), kiểm tra repo trả về HTTP {repo_resp.status_code}.",
+    }
+
+
+def inject_hf_token_into_script(script_text: str, hf_token: str = "", base_dir: str = None) -> str:
     """Tự động nhúng Hugging Face Token vào mã nguồn Colab/Kaggle khi người dùng bấm Copy."""
     if not script_text:
         return script_text
-    tok = (hf_token or get_saved_hf_token()).strip()
+    tok = (hf_token or get_saved_hf_token(base_dir=base_dir)).strip()
     if not tok:
         return script_text
     safe_tok = tok.replace("\\", "\\\\").replace('"', '\\"')
@@ -926,27 +1064,74 @@ def inject_hf_token_into_script(script_text: str, hf_token: str = "") -> str:
     return pattern.sub(rf'\1"{safe_tok}"\2', script_text, count=1)
 
 
-def load_colab_run_script(include_token: bool = True) -> str:
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    script_path = os.path.join(base_dir, "colab", "colab_run_script.py")
+def export_notebook_with_token(
+    target: str = "colab",
+    hf_token: str = "",
+    base_dir: str = None,
+    output_dir: str = None,
+) -> str:
+    """
+    Xuất bản sao Notebook (.ipynb) đã gắn sẵn HF Access Key vào user_data/omnivoice/exports/
+    (thư mục đã gitignore), tuyệt đối KHÔNG sửa file .ipynb gốc trong colab/ để an toàn GitHub.
+    """
+    root = _resolve_project_root(base_dir)
+    is_kaggle = str(target or "").strip().lower() == "kaggle"
+    src_name = "OmniVoice_Kaggle_T4x2_Server.ipynb" if is_kaggle else "OmniVoice_Colab_Server.ipynb"
+    out_name = "OmniVoice_Kaggle_T4x2_Server_READY.ipynb" if is_kaggle else "OmniVoice_Colab_Server_READY.ipynb"
+    src_path = os.path.join(root, "colab", src_name)
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"Không tìm thấy notebook nguồn: {src_path}")
+
+    tok = (hf_token or get_saved_hf_token(base_dir=root)).strip()
+    with open(src_path, "r", encoding="utf-8") as f:
+        nb_data = json.load(f)
+
+    if tok and isinstance(nb_data, dict):
+        for cell in nb_data.get("cells", []):
+            if cell.get("cell_type") != "code":
+                continue
+            src = cell.get("source", [])
+            if isinstance(src, list):
+                joined = "".join(src)
+                if "HF_TOKEN" in joined:
+                    injected = inject_hf_token_into_script(joined, hf_token=tok)
+                    cell["source"] = injected.splitlines(keepends=True)
+                    break
+            elif isinstance(src, str) and "HF_TOKEN" in src:
+                cell["source"] = inject_hf_token_into_script(src, hf_token=tok)
+                break
+
+    dest_dir = os.path.abspath(output_dir) if output_dir else os.path.join(root, "user_data", "omnivoice", "exports")
+    os.makedirs(dest_dir, exist_ok=True)
+    out_path = os.path.join(dest_dir, out_name)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(nb_data, f, indent=1, ensure_ascii=False)
+    return out_path
+
+
+def load_colab_run_script(include_token: bool = None, base_dir: str = None) -> str:
+    root = _resolve_project_root(base_dir)
+    script_path = os.path.join(root, "colab", "colab_run_script.py")
     if os.path.exists(script_path):
         try:
             with open(script_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
-                return inject_hf_token_into_script(content) if include_token else content
+                do_inject = get_auto_inject_hf_token(base_dir=root) if include_token is None else bool(include_token)
+                return inject_hf_token_into_script(content, base_dir=root) if do_inject else content
         except Exception:
             pass
     return ""
 
 
-def load_kaggle_run_script(include_token: bool = True) -> str:
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    script_path = os.path.join(base_dir, "colab", "kaggle_t4x2_server.py")
+def load_kaggle_run_script(include_token: bool = None, base_dir: str = None) -> str:
+    root = _resolve_project_root(base_dir)
+    script_path = os.path.join(root, "colab", "kaggle_t4x2_server.py")
     if os.path.exists(script_path):
         try:
             with open(script_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
-                return inject_hf_token_into_script(content) if include_token else content
+                do_inject = get_auto_inject_hf_token(base_dir=root) if include_token is None else bool(include_token)
+                return inject_hf_token_into_script(content, base_dir=root) if do_inject else content
         except Exception:
             pass
     return ""

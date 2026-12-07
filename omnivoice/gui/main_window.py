@@ -27,6 +27,7 @@ from omnivoice.gui.dialogs import (
 )
 from omnivoice.gui.voice_library import VoiceLibraryDialog
 from omnivoice.gui.workflow_widget import WorkflowWidget
+from omnivoice.utils.colab_client import mask_hf_token, sync_hf_token_env
 
 
 class WheelGuardFilter(QObject):
@@ -117,7 +118,11 @@ class MainWindow(QMainWindow):
 
     def load_app_config(self):
         cfg_path = os.path.join("user_data", "omnivoice", "config.json")
-        default_cfg = {"default_steps": 26, "cross_lingual_steps": 60}
+        default_cfg = {
+            "default_steps": 26,
+            "cross_lingual_steps": 60,
+            "auto_inject_hf_token": True,
+        }
         if os.path.exists(cfg_path):
             try:
                 with open(cfg_path, "r", encoding="utf-8") as f:
@@ -126,6 +131,7 @@ class MainWindow(QMainWindow):
                         default_cfg.update(data)
             except Exception as e:
                 logging.warning(f"Failed to load config.json: {e}")
+        sync_hf_token_env(str(default_cfg.get("hf_token", "") or "").strip())
         return default_cfg
 
     def save_app_config(self, cfg=None):
@@ -138,6 +144,8 @@ class MainWindow(QMainWindow):
                 json.dump(self.app_config, f, indent=2, ensure_ascii=False)
         except Exception as e:
             logging.warning(f"Failed to save config.json: {e}")
+        sync_hf_token_env(str(self.app_config.get("hf_token", "") or "").strip())
+        self._update_hf_key_badge()
 
     def init_ui(self):
         self.setWindowTitle("Đặng Bảo Hưng - 0338484668 - G-OmniVoice Studio (VN · EN · Colab GPU)")
@@ -208,6 +216,11 @@ class MainWindow(QMainWindow):
         btn_mcp.setProperty("class", "btnSecondary")
         btn_mcp.setToolTip("Quản lý kết nối Giao thức MCP (Model Context Protocol) cho Claude Desktop, Cursor, Antigravity...")
         btn_mcp.clicked.connect(self.show_mcp_dialog)
+        self.btn_hf_key_badge = QPushButton()
+        self.btn_hf_key_badge.setCursor(Qt.PointingHandCursor)
+        self.btn_hf_key_badge.clicked.connect(self.show_settings)
+        self._update_hf_key_badge()
+
         btn_settings = QPushButton("⚙️ Settings")
         btn_settings.setProperty("class", "btnSecondary")
         btn_settings.clicked.connect(self.show_settings)
@@ -218,6 +231,7 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.btn_theme_toggle)
         top_bar.addWidget(btn_about)
         top_bar.addWidget(btn_mcp)
+        top_bar.addWidget(self.btn_hf_key_badge)
         top_bar.addWidget(btn_settings)
         apply_elevated_shadow(header_frame, blur_radius=32, offset_y=6, alpha=170)
         main_layout.addWidget(header_frame)
@@ -465,6 +479,40 @@ class MainWindow(QMainWindow):
             else:
                 self.btn_theme_toggle.setText("🛡️ Tối (Dịu Mắt)")
 
+    def _update_hf_key_badge(self):
+        if not hasattr(self, "btn_hf_key_badge"):
+            return
+        hf_tok = str(self.app_config.get("hf_token", "") or "").strip()
+        hf_user = str(self.app_config.get("hf_username", "") or "").strip()
+        auto_inj = bool(self.app_config.get("auto_inject_hf_token", True))
+        if hf_tok:
+            masked = mask_hf_token(hf_tok)
+            user_str = f" (@{hf_user})" if hf_user else ""
+            self.btn_hf_key_badge.setText("🔑 HF Key: Sẵn sàng")
+            self.btn_hf_key_badge.setToolTip(
+                f"Đã lưu Hugging Face Access Key{user_str}: {masked}\n"
+                f"Tự động nhúng khi Copy Colab/Kaggle: {'Bật' if auto_inj else 'Tắt'}\n"
+                "Bấm để chỉnh sửa hoặc kiểm tra lại Key trong Cài đặt."
+            )
+            self.btn_hf_key_badge.setStyleSheet(
+                "QPushButton { background-color: rgba(16, 185, 129, 0.16); color: #10b981; "
+                "border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 7px; "
+                "padding: 4px 10px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background-color: rgba(16, 185, 129, 0.26); }"
+            )
+        else:
+            self.btn_hf_key_badge.setText("🔑 Chưa cài HF Key")
+            self.btn_hf_key_badge.setToolTip(
+                "Chưa thiết lập Hugging Face Access Key cho G-OmniVoice.\n"
+                "Bấm vào đây để nhập 1 lần — các lần sau tự động dùng bình thường."
+            )
+            self.btn_hf_key_badge.setStyleSheet(
+                "QPushButton { background-color: rgba(245, 158, 11, 0.18); color: #f59e0b; "
+                "border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 7px; "
+                "padding: 4px 10px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background-color: rgba(245, 158, 11, 0.30); }"
+            )
+
     def _apply_main_theme_tokens(self):
         t = get_theme_tokens()
         if hasattr(self, "lbl_edition_badge"):
@@ -499,6 +547,7 @@ class MainWindow(QMainWindow):
             app.setStyleSheet(get_theme_stylesheet(new_theme))
         self._apply_main_theme_tokens()
         self._apply_sidebar_theme_tokens()
+        self._update_hf_key_badge()
         for wf in getattr(self, "workflows", []):
             if hasattr(wf, "refresh_theme_styles"):
                 wf.refresh_theme_styles()
@@ -508,25 +557,29 @@ class MainWindow(QMainWindow):
         dialog = AboutDialog(self)
         dialog.exec()
 
-    def show_settings(self):
+    def show_settings(self, checked: bool = False, *, silent_confirm: bool = False) -> bool:
         dialog = SettingsDialog(self.app_config, self)
         if dialog.exec() == QDialog.Accepted:
             self.app_config = dialog.get_config()
             self.save_app_config(self.app_config)
-            def_steps = self.app_config.get("default_steps", 26)
-            cross_steps = self.app_config.get("cross_lingual_steps", 60)
-            hf_tok = str(self.app_config.get("hf_token", "") or "").strip()
-            tok_status = f"Đã cấu hình ({hf_tok[:6]}...{hf_tok[-4:]})" if len(hf_tok) >= 12 else ("Đã cấu hình" if hf_tok else "Chưa nhập")
-            QMessageBox.information(
-                self,
-                "⚙️ Cài Đặt Hệ Thống",
-                f"Đã lưu thành công cấu hình hệ thống!\n\n"
-                f"• Hugging Face Token (G-OmniVoice): {tok_status}\n"
-                f"• Step mặc định Workflow: {def_steps} steps\n"
-                f"• Step tạo giọng chuyển ngữ (Việt/Anh): {cross_steps} steps\n\n"
-                "Token HF sẽ tự động nhúng khi bấm Copy Colab / Copy Kaggle.\n"
-                "Các Workflow hiện tại vẫn giữ nguyên cài đặt riêng của bạn."
-            )
+            if not silent_confirm:
+                def_steps = self.app_config.get("default_steps", 26)
+                cross_steps = self.app_config.get("cross_lingual_steps", 60)
+                hf_tok = str(self.app_config.get("hf_token", "") or "").strip()
+                auto_inj = bool(self.app_config.get("auto_inject_hf_token", True))
+                tok_status = f"Đã cấu hình ({mask_hf_token(hf_tok)})" if hf_tok else "Chưa nhập"
+                QMessageBox.information(
+                    self,
+                    "⚙️ Cài Đặt Hệ Thống",
+                    f"Đã lưu thành công cấu hình hệ thống!\n\n"
+                    f"• Hugging Face Access Key: {tok_status}\n"
+                    f"• Tự động nhúng khi Copy Colab / Kaggle: {'Bật' if auto_inj else 'Tắt'}\n"
+                    f"• Step mặc định Workflow: {def_steps} steps\n"
+                    f"• Step tạo giọng chuyển ngữ (Việt/Anh): {cross_steps} steps\n\n"
+                    "Lần mở app sau sẽ tự nạp sẵn Key — bạn chỉ cần bấm Copy Colab/Kaggle và dùng bình thường."
+                )
+            return True
+        return False
 
     def show_mcp_dialog(self):
         dialog = McpServerDialog(self)

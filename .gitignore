@@ -37,5 +37,6 @@ user_data/omnivoice/*
 user_data/omnivoice/voices/
 user_data/omnivoice/voices/*
 user_data/omnivoice/outputs/
+user_data/omnivoice/exports/
 user_data/**/*.json
 *.pt

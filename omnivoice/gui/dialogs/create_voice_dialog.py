@@ -32,7 +32,8 @@ from omnivoice.gui.styles import (
 
 from omnivoice.utils.colab_client import (
     ColabClient, load_colab_run_script, COLAB_RUN_SCRIPT,
-    load_kaggle_run_script, KAGGLE_RUN_SCRIPT, get_colab_batch_size
+    load_kaggle_run_script, KAGGLE_RUN_SCRIPT, get_colab_batch_size,
+    get_saved_hf_token, get_auto_inject_hf_token, mask_hf_token
 )
 from omnivoice.workers import (
     VoiceCreateWorker, VoicePrepareWorker, CrossLingualVoiceWorker,
@@ -1638,8 +1639,44 @@ class CreateVoiceDialog(QDialog):
         super().showEvent(event)
         self.center_on_screen()
 
+    def _ensure_hf_token_before_copy(self, platform_name: str):
+        auto_inject = get_auto_inject_hf_token()
+        tok = get_saved_hf_token()
+        if not auto_inject:
+            return (True, False, "")
+        if tok:
+            return (True, True, mask_hf_token(tok))
+
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Warning)
+        msg_box.setWindowTitle("🔑 Chưa Cài Hugging Face Access Key")
+        msg_box.setText(
+            f"Bạn chưa thiết lập <b>Hugging Face Access Key</b> để tải model G-OmniVoice trên {platform_name}.\n\n"
+            "Chỉ cần dán Key 1 lần trong Cài Đặt — các lần sau hệ thống tự nhúng sẵn."
+        )
+        btn_open_cfg = msg_box.addButton("⚙️ Mở Cài Đặt nhập Key", QMessageBox.AcceptRole)
+        btn_copy_plain = msg_box.addButton("📋 Copy không kèm Key", QMessageBox.DestructiveRole)
+        msg_box.addButton("Hủy", QMessageBox.RejectRole)
+        msg_box.exec()
+
+        clicked = msg_box.clickedButton()
+        if clicked == btn_open_cfg:
+            if self.main_window and hasattr(self.main_window, "show_settings"):
+                self.main_window.show_settings(silent_confirm=True)
+            new_tok = get_saved_hf_token()
+            new_auto = get_auto_inject_hf_token()
+            if new_tok:
+                return (True, new_auto, mask_hf_token(new_tok) if new_auto else "")
+            return (False, False, "")
+        if clicked == btn_copy_plain:
+            return (True, False, "")
+        return (False, False, "")
+
     def quick_copy_colab_code(self):
-        script_code = load_colab_run_script() or COLAB_RUN_SCRIPT
+        proceed, include_tok, masked = self._ensure_hf_token_before_copy("Google Colab")
+        if not proceed:
+            return
+        script_code = load_colab_run_script(include_token=include_tok) or COLAB_RUN_SCRIPT
         batch_val = get_colab_batch_size()
         clipboard = QApplication.clipboard()
         clipboard.setText(script_code.strip())
@@ -1647,7 +1684,8 @@ class CreateVoiceDialog(QDialog):
             self.btn_colab_copy.setText('✅ Đã Copy Colab!')
             self.btn_colab_copy.setStyleSheet('background: #059669; color: #ffffff; font-weight: bold;')
             QTimer.singleShot(2500, self._restore_copy_button)
-        self.log(f'📋 [CLIPBOARD] Đã sao chép toàn bộ mã nguồn Google Colab (Batch {batch_val}) vào bộ nhớ tạm!')
+        tok_note = f"Đã nhúng HF Key ({masked})" if (include_tok and masked) else "Không nhúng HF Key"
+        self.log(f'📋 [CLIPBOARD] Đã sao chép mã nguồn Google Colab (Batch {batch_val} · {tok_note}) vào bộ nhớ tạm!')
 
     def _restore_copy_button(self):
         if hasattr(self, 'btn_colab_copy'):
@@ -1655,7 +1693,10 @@ class CreateVoiceDialog(QDialog):
             self.btn_colab_copy.setStyleSheet('')
 
     def quick_copy_kaggle_code(self):
-        script_code = load_kaggle_run_script() or KAGGLE_RUN_SCRIPT
+        proceed, include_tok, masked = self._ensure_hf_token_before_copy("Kaggle")
+        if not proceed:
+            return
+        script_code = load_kaggle_run_script(include_token=include_tok) or KAGGLE_RUN_SCRIPT
         batch_val = get_colab_batch_size()
         clipboard = QApplication.clipboard()
         clipboard.setText(script_code.strip())
@@ -1663,7 +1704,8 @@ class CreateVoiceDialog(QDialog):
             self.btn_kaggle_copy.setText('✅ Đã Copy Kaggle!')
             self.btn_kaggle_copy.setStyleSheet('background: #059669; color: #ffffff; font-weight: bold;')
             QTimer.singleShot(2500, self._restore_kaggle_copy_button)
-        self.log(f'📋 [CLIPBOARD] Đã sao chép toàn bộ mã nguồn Kaggle Dual-GPU (T4 x2 · Batch {batch_val}) vào bộ nhớ tạm!')
+        tok_note = f"Đã nhúng HF Key ({masked})" if (include_tok and masked) else "Không nhúng HF Key"
+        self.log(f'📋 [CLIPBOARD] Đã sao chép mã nguồn Kaggle Dual-GPU (T4 x2 · Batch {batch_val} · {tok_note}) vào bộ nhớ tạm!')
 
     def _restore_kaggle_copy_button(self):
         if hasattr(self, 'btn_kaggle_copy'):
