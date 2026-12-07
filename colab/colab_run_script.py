@@ -512,7 +512,7 @@ def _calc_vn_en_syllable_weight(text: str) -> float:
         elif tok.isupper() and len(tok) >= 2:
             v_g = len(re.findall(r"[aeiouy]+", tok.lower()))
             total += (min(len(tok), 5) if v_g == 0 else max(1.4, v_g + 0.4)) * 2.70
-        elif len(tok) <= 4 and not _DUR_EN_HINT_RE.search(tok.lower()):
+        elif len(tok) <= 4 and len(re.findall(r"[aeiouy]+", tok.lower())) == 1 and not _DUR_EN_HINT_RE.search(tok.lower()):
             total += 3.0 + len(tok) * 0.14
         else:
             core = tok.lower()

@@ -101,10 +101,10 @@ def apply_youtube_broadcast_mastering(
                 attenuation = np.minimum(0.45, excess / (sib_env + 1e-9) * 0.55)
                 y = y - sib * attenuation
 
-    # 3. Loudness normalization to -14 LUFS (clamped gain -9dB .. +11dB)
+    # 3. Loudness normalization to -14 LUFS (clamped gain -12dB .. +16dB)
     cur_lufs = measure_speech_lufs(y, sr)
     if cur_lufs > -55.0:
-        gain_db = max(-9.0, min(11.0, target_lufs - cur_lufs))
+        gain_db = max(-12.0, min(16.0, target_lufs - cur_lufs))
         gain_lin = 10.0 ** (gain_db / 20.0)
         y = y * gain_lin
 

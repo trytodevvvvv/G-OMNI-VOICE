@@ -66,8 +66,8 @@ def _estimate_token_syllable_weight(tok: str) -> float:
             return min(len(tok), 5) * 2.70
         return max(1.4, v_groups + 0.4) * 2.70
 
-    # Từ tiếng Việt không dấu (ngắn <= 4 ký tự và không chứa cụm phụ âm/kết thúc ngoại lai)
-    if len(tok) <= 4 and not _EN_FOREIGN_HINT_RE.search(low):
+    # Từ tiếng Việt không dấu (ngắn <= 4 ký tự, đúng 1 cụm nguyên âm và không chứa cụm phụ âm/kết thúc ngoại lai)
+    if len(tok) <= 4 and len(re.findall(r"[aeiouy]+", low)) == 1 and not _EN_FOREIGN_HINT_RE.search(low):
         return 3.0 + len(tok) * 0.14
 
     # Từ tiếng Anh / tên riêng châu Âu -> ước lượng theo số âm tiết (nhóm nguyên âm),

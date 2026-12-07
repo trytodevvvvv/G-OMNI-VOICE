@@ -697,8 +697,8 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             ColabClient.invalidate_doh_cache(test_host)
 
         # 8. Verify Voice Clone clean prosody presets, defaults & workflow persistence
-        self.assertEqual(self.wf.slider_pos_temp.value(), 30)
-        self.assertEqual(self.wf.lbl_pos_temp.text(), "3.00")
+        self.assertEqual(self.wf.slider_pos_temp.value(), 15)
+        self.assertEqual(self.wf.lbl_pos_temp.text(), "1.50")
         self.assertEqual(self.wf.slider_class_temp.value(), 0)
         self.assertEqual(self.wf.lbl_class_temp.text(), "0.00")
         self.assertEqual(self.wf.slider_steps.value(), 32)
@@ -735,7 +735,8 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             kw_whisper = self.wf._build_clone_synthesis_kwargs(td, "test_whisper")
             self.assertEqual(kw_whisper.get("instruct"), "whisper")
 
-        # Auto language on Vietnamese text locks payload['language'] to 'Vietnamese', while English stays None
+        # Auto language (None) keeps payload['language'] as None for server-side per-chunk routing,
+        # while explicit language='Vietnamese' forwards 'Vietnamese' in the payload
         cc_lang = ColabClient("https://dummy.trycloudflare.com")
         captured_payloads = []
 
@@ -762,7 +763,7 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             cc_lang.generate_studio_batch(
                 [{"text": "Bản tin bóng đá hôm nay rất hấp dẫn.", "voice_key": "k1", "speed": 1.0}],
                 {},
-                language=None,
+                language="Vietnamese",
             )
             cc_lang.generate_studio_batch(
                 [{"text": "Welcome to today football news.", "voice_key": "k1", "speed": 1.0}],
@@ -775,32 +776,30 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use kjanh/KhanhTTS-OmniVoice, Vietnamese <=20-word sweet-spot chunking (108/115), mid_sil=380, 1.03x tight duration, and khanhtts-vn-v1 handshake
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (230/220), mid_sil=260, and gomnivoice-vn-en-v4 handshake
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.07-khanhtts-vn-v1")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.07-gomnivoice-vn-en-v4")
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
-        self.assertIn('"kjanh/KhanhTTS-OmniVoice"', colab_src)
-        self.assertIn('"kjanh/KhanhTTS-OmniVoice"', kaggle_src)
+        self.assertIn('"g-group-ai-lab/g-omnivoice"', colab_src)
+        self.assertIn('"g-group-ai-lab/g-omnivoice"', kaggle_src)
         self.assertNotIn('"k2-fsa/OmniVoice"', colab_src)
         self.assertNotIn('"k2-fsa/OmniVoice"', kaggle_src)
-        self.assertEqual(self.wf.cb_lang.currentText(), "Vietnamese")
-        self.assertIn("mid_sil=380", colab_src)
-        self.assertIn("mid_sil=380", kaggle_src)
-        self.assertIn("keep_mid_sil=180", colab_src)
-        self.assertIn("keep_mid_sil=180", kaggle_src)
-        self.assertIn("est_duration * 1.03", colab_src)
-        self.assertIn("est_duration * 1.03", kaggle_src)
+        self.assertEqual(self.wf.cb_lang.currentText(), "Auto")
+        self.assertIn("mid_sil=260", colab_src)
+        self.assertIn("mid_sil=260", kaggle_src)
+        self.assertIn("keep_mid_sil=135", colab_src)
+        self.assertIn("keep_mid_sil=135", kaggle_src)
         self.assertIn("_qa_evaluate_clip", colab_src)
         self.assertIn("_qa_evaluate_clip", kaggle_src)
         self.assertIn('"qa_warnings"', colab_src)
         self.assertIn('"qa_warnings"', kaggle_src)
         self.assertNotIn("tighten_duration", colab_src)
         self.assertNotIn("tighten_duration", kaggle_src)
-        self.assertIn("short_lim = 135 if _is_cjk_kr(norm_t) else (115 if is_vi_t else 190)", colab_src)
-        self.assertIn("short_lim = 135 if _is_cjk_kr(norm_t) else (115 if is_vi_t else 190)", kaggle_src)
+        self.assertIn("short_lim = 230 if is_vi_t else 220", colab_src)
+        self.assertIn("short_lim = 230 if is_vi_t else 220", kaggle_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", colab_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", kaggle_src)
 

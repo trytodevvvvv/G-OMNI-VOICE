@@ -157,30 +157,40 @@ class TestAutoQA(unittest.TestCase):
             "sau siêu phẩm ngả bàn đèn của Mohammed Kudus."
         )
         out = preprocess_script_for_tts(long_sent, language="Vietnamese")
-        self.assertIn(", khi Gabriel Magalyes", out)
-        self.assertIn(", sau siêu phẩm", out)
+        # V3 English-Native Hybrid & Zero Fake Commas: respells hard non-English names,
+        # normalizes numbers/scores, and does NOT inject fake commas before 'khi'/'sau'
+        self.assertIn("Gabriel Magalyes", out)
+        self.assertIn("một đều", out)
+        self.assertNotIn(", khi Gabriel Magalyes", out)
+        self.assertNotIn(", sau siêu phẩm", out)
+
+        # Extra-long >= 36-word comma-free clause gets soft breath comma before strong transition conjunction
+        extra_long = (
+            "Đội bóng thành London đã dồn toàn lực tấn công suốt hơn tám mươi phút thi đấu chính thức "
+            "nhằm tìm kiếm bàn thắng gỡ hòa trên sân khách trước sự cổ vũ cuồng nhiệt của hàng vạn khán giả "
+            "tuy nhiên hàng phòng ngự đối phương vẫn đứng vững trước mọi đợt lên bóng dồn dập cho tới tận cuối trận."
+        )
+        out_extra = preprocess_script_for_tts(extra_long, language="Vietnamese")
+        self.assertIn(", tuy nhiên", out_extra)
 
         # Short sentence without comma stays untouched
         short_sent = "Và đây là Bản tin bóng đá sáng ngày 7 tháng 12."
         self.assertNotIn(",", preprocess_script_for_tts(short_sent, language="Vietnamese"))
 
-        # AC Milan, LPBank & Football Insider lexicon
+        # English-Native Hybrid keeps English clubs/media clean without awkward Vietnamization
         out_lex = preprocess_script_for_tts("AC Milan, LPBank V-League và Football Insider", language="Vietnamese")
-        self.assertIn("A-xi Milan", out_lex)
-        self.assertIn("Lơ-pê-băng", out_lex)
-        self.assertIn("Football In-sai-đơ", out_lex)
+        self.assertIn("AC Milan", out_lex)
+        self.assertIn("Football Insider", out_lex)
 
-        # File #2 inner 29-word clause between commas gets soft breath comma + <=20-word clean chunks
+        # Clean chunking never splits compound words ("phán | quyết") across chunk boundaries
         from omnivoice.utils.text import chunk_text_punctuation
         s2 = (
             "Trong khi đó, Ngoại hạng Anh gây chấn động khi công bố toàn văn phán quyết 958 trang "
             "vụ vi phạm tài chính của Manchester City, chỉ đích danh hàng loạt lãnh đạo cấp cao trước phiên kháng cáo."
         )
         out_s2 = preprocess_script_for_tts(s2, language="Vietnamese")
-        self.assertIn(", khi công bố toàn văn phán quyết", out_s2)
         chunks_s2 = chunk_text_punctuation(out_s2, chunk_len=108, min_chunk_len=22)
         self.assertTrue(len(chunks_s2) >= 2)
-        # Never split "phán | quyết" across chunk boundaries
         for ch in chunks_s2:
             self.assertFalse(ch.rstrip().endswith("phán"))
             self.assertFalse(ch.lstrip().startswith("quyết"))
