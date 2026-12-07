@@ -393,8 +393,20 @@ _SINGLE_DIGIT_PATTERN = re.compile(r"(?<![\w\-/:])(?<!\d[.,])([0-9])(?![\w\-/:%]
 _VN_EXCLUSIVE_WORD_CHARS = re.compile(
     r"(?i)[ăâđơưằẳẵắặầẩẫấậềểễếệồổỗốộờởỡớợừửữứựảạẻẽẹỉĩịỏọủũụỳỷỹỵ]"
 )
-_NON_VN_EURO_CHARS = re.compile(r"[çÇšŠćĆčČžŽñÑğĞşŞłŁøØåÅäÄöÖüÜß]")
+_NON_VN_EURO_CHARS = re.compile(r"[çÇšŠćĆčČžŽñÑğĞşŞłŁøØåÅäÄöÖüÜßïÏëËîÎûÛ]")
+_FOREIGN_ONLY_FINAL_RE = re.compile(r"(?i)[bdfklqrsvxz]$")
 _VOWEL_CLUSTER_RE = re.compile(r"(?i)[aeiouyàáâãäåèéêëìíîïòóôõöøùúûüýÿ]+")
+_SHORT_ACCENTED_FOREIGN_NAMES: Dict[str, str] = {
+    "Théo": "Theo",
+    "Léo": "Leo",
+    "Matéo": "Mateo",
+    "Diégo": "Diego",
+    "Tiágo": "Tiago",
+    "João": "Joao",
+    "Raúl": "Raul",
+    "Saúl": "Saul",
+    "Paúl": "Paul",
+}
 _FOREIGN_CHAR_TRANSLIT = str.maketrans({
     "ç": "s", "Ç": "S",
     "š": "sh", "Š": "Sh",
@@ -418,10 +430,10 @@ _VN_DIGITS = ("không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", 
 
 def _strip_foreign_multisyllable_accents(text: str) -> str:
     """
-    Khử dấu trọng âm ngoại lai (é, á, í, ó, ú, ã, ç, š, ć...) trên các tên riêng đa âm tiết viết liền
-    chưa có trong từ điển (vd: Roméo -> Romeo, Sangaré -> Sangare, Martínez -> Martinez, Vlahović -> Vlahovich)
-    để ngăn TTS đọc lầm thành thanh sắc/ngã tiếng Việt ('Rô-méo', 'Xan-ga-rế', 'Ma-tí-nét').
-    Bảo toàn 100% từ tiếng Việt (vì mọi từ đơn tiếng Việt chỉ có tối đa 1 cụm nguyên âm).
+    Khử dấu trọng âm ngoại lai (é, á, í, ó, ú, ã, ï, ë, ç, š, ć...) trên các tên riêng nước ngoài
+    chưa có trong từ điển (vd: Roméo -> Romeo, Théo -> Theo, Léo -> Leo, Raúl -> Raul, Aït-Nouri -> Ait-Nouri,
+    Sangaré -> Sangare, Martínez -> Martinez, Vlahović -> Vlahovich) để ngăn TTS đọc lầm thành thanh sắc/ngã tiếng Việt.
+    Bảo toàn 100% từ tiếng Việt (vì mọi từ đơn tiếng Việt chỉ có tối đa 1 cụm nguyên âm và không kết thúc bằng l/r/s/d/f/k/v/x/z).
     """
     import unicodedata
 
@@ -429,17 +441,21 @@ def _strip_foreign_multisyllable_accents(text: str) -> str:
         tok = m.group(0)
         if tok.isascii():
             return tok
+        if tok in _SHORT_ACCENTED_FOREIGN_NAMES:
+            return _SHORT_ACCENTED_FOREIGN_NAMES[tok]
         if _VN_EXCLUSIVE_WORD_CHARS.search(tok):
             return tok
-        has_euro_char = bool(_NON_VN_EURO_CHARS.search(tok)) or ("oã" in tok.lower()) or ("aõ" in tok.lower())
+        low = tok.lower()
+        has_euro_char = bool(_NON_VN_EURO_CHARS.search(tok)) or ("oã" in low) or ("aõ" in low)
+        has_foreign_final = bool(_FOREIGN_ONLY_FINAL_RE.search(low))
         vowel_clusters = _VOWEL_CLUSTER_RE.findall(tok)
-        if not has_euro_char and len(vowel_clusters) < 2:
+        if not has_euro_char and not has_foreign_final and len(vowel_clusters) < 2:
             return tok
         trans = tok.translate(_FOREIGN_CHAR_TRANSLIT)
         decomposed = unicodedata.normalize("NFKD", trans)
         return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
 
-    return re.sub(r"(?<![\w\-])[A-Za-zÀ-ỹĀ-ž]{3,}(?![\w\-])", _clean_tok, text)
+    return re.sub(r"(?<!\w)[A-Za-zÀ-ỹĀ-ž]{3,}(?!\w)", _clean_tok, text)
 
 
 def _vn_under_100(n: int) -> str:

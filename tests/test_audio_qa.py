@@ -255,6 +255,48 @@ class TestAutoQA(unittest.TestCase):
         dur_3s = est.estimate_duration(target_long, short_ref_text, ref_duration=3.5)
         self.assertLess(dur_3s, 9.5)
 
+    def test_v6_pitch_spike_detector_and_leipzig_respelling(self):
+        from omnivoice.utils.audio_qa import detect_pitch_spike_glitches, evaluate_audio_qa
+        from omnivoice.utils.non_verbal import preprocess_script_for_tts
+
+        # 1. German 'ei' clubs respelled to English-native phonetics while Manchester United stays intact
+        s = "Manchester United tiếp đón RB Leipzig, còn Eintracht Frankfurt gặp Freiburg."
+        out = preprocess_script_for_tts(s, language="Auto")
+        self.assertIn("Manchester United", out)
+        self.assertIn("RB Lipezig", out)
+        self.assertIn("Aintrakht Frankfurt", out)
+        self.assertIn("Fryburg", out)
+
+        # 2. Steady 160Hz broadcast voice -> PASS
+        sr = 24000
+        t_clean = np.arange(int(3.0 * sr)) / sr
+        f_clean = 160.0 + 18.0 * np.sin(2.0 * np.pi * 1.5 * t_clean)
+        phase_clean = 2.0 * np.pi * np.cumsum(f_clean) / sr
+        wav_clean = (0.25 * np.sin(phase_clean) + 0.08 * np.sin(2.0 * phase_clean)).astype(np.float32)
+        res_clean = detect_pitch_spike_glitches(wav_clean, sr)
+        self.assertTrue(res_clean["passed"], f"Clean steady voice should pass: {res_clean}")
+
+        # 3. Severe rollercoaster pitch jump (160Hz -> 305Hz -> 105Hz -> 310Hz -> 105Hz) -> FAIL
+        def _tone(freq, dur):
+            tt = np.arange(int(dur * sr)) / sr
+            return (0.25 * np.sin(2.0 * np.pi * freq * tt) + 0.06 * np.sin(4.0 * np.pi * freq * tt)).astype(np.float32)
+
+        wav_spike = np.concatenate([
+            _tone(160.0, 0.80),
+            _tone(305.0, 0.25),
+            _tone(105.0, 0.25),
+            _tone(310.0, 0.25),
+            _tone(105.0, 0.25),
+            _tone(160.0, 1.20),
+        ])
+        res_spike = detect_pitch_spike_glitches(wav_spike, sr)
+        self.assertFalse(res_spike["passed"], f"Severe pitch spike must fail: {res_spike}")
+        self.assertIn("pitch_spike", str(res_spike["reason"]))
+
+        eval_spike = evaluate_audio_qa(wav_spike, sr, "Manchester United gặp Lipezig tại sân nhà.", asr_text=None)
+        self.assertFalse(eval_spike["passed"])
+        self.assertTrue(any(str(r).startswith("pitch_spike") for r in eval_spike["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

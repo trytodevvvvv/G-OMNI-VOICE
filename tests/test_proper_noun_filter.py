@@ -126,6 +126,41 @@ class TestProperNounFilterAndRouter(unittest.TestCase):
         self.assertEqual(lines[0], "Liverpool beat Arsenal 3-0 at Anfield!")
         self.assertIn("Florian Virts giúp Bayern thắng hai một trước Marsay", lines[1])
 
+    def test_accented_foreign_players_and_multisyllable_bilingual_routing(self):
+        # 1. Roméo Lavia -> Romeo Lavia AND routed to vi_en_mixed (language=None), not vi_pure!
+        s_romeo = preprocess_script_for_tts("Hôm nay Roméo Lavia đá rất hay.", language="Auto")
+        self.assertIn("Romeo Lavia", s_romeo)
+        self.assertNotIn("Roméo", s_romeo)
+        seg, foreign = classify_segment_language(s_romeo)
+        self.assertEqual(seg, "vi_en_mixed")
+        self.assertIsNone(resolve_smart_tts_language(s_romeo, "Auto"))
+        self.assertIn("Romeo", foreign)
+        self.assertIn("Lavia", foreign)
+
+        # 2. Other multisyllabic foreign names without rare consonants (Saka, Nusa, Mbappe, Dembele) -> vi_en_mixed
+        for s_name in (
+            "Tiền đạo Saka ghi bàn mở tỷ số.",
+            "Cầu thủ trẻ Nusa đang lên phong độ.",
+            "Ngôi sao Mbappé chuẩn bị đá chính.",
+        ):
+            out_n = preprocess_script_for_tts(s_name, language="Auto")
+            self.assertEqual(classify_segment_language(out_n)[0], "vi_en_mixed", f"Expected mixed for: {out_n}")
+
+        # 3. Short accented & hyphenated foreign names (Théo, Léo, Raúl, Aït-Nouri, João) cleanly stripped
+        s_short = (
+            "Cầu thủ Théo Hernandez, Léo Ortiz, Raúl Jiménez, Rayan Aït-Nouri và João Pedro cùng ra sân."
+        )
+        out_short = preprocess_script_for_tts(s_short, language="Auto")
+        for expected in ("Theo Hernandez", "Leo Ortiz", "Raul Jimenez", "Rayan Ait-Nouri", "Joao Pedro"):
+            self.assertIn(expected, out_short)
+        for bad in ("Théo", "Léo", "Raúl", "Aït-Nouri", "João"):
+            self.assertNotIn(bad, out_short)
+
+        # 4. Pure Vietnamese sentences (including unaccented VN monosyllables) stay 100% untouched & vi_pure
+        vi_pure = "Chiều nay đội tuyển Việt Nam tập chiến thuật trong sân vận động quốc gia."
+        self.assertEqual(preprocess_script_for_tts(vi_pure, language="Auto"), vi_pure)
+        self.assertEqual(classify_segment_language(vi_pure)[0], "vi_pure")
+
 
 if __name__ == "__main__":
     unittest.main()

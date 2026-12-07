@@ -776,13 +776,15 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v5 handshake
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v6 handshake
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.08-gomnivoice-vn-en-v5")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.08-gomnivoice-vn-en-v6")
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("_qa_detect_pitch_glitches", colab_src)
+        self.assertIn("_qa_detect_pitch_glitches", kaggle_src)
         self.assertIn('"g-group-ai-lab/g-omnivoice"', colab_src)
         self.assertIn('"g-group-ai-lab/g-omnivoice"', kaggle_src)
         self.assertNotIn('"k2-fsa/OmniVoice"', colab_src)
@@ -802,6 +804,20 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertIn("short_lim = 255 if is_vi_t else 230", kaggle_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", colab_src)
         self.assertIn("p_buf, f_out = 0.080, 0.012", kaggle_src)
+
+        # Verify QA Review state resets cleanly on new script and updates from any SynthesisWorker (direct or queue)
+        fake_w = MagicMock()
+        fake_w.generated_records = [{"seq": 1, "text": "Câu mới.", "path": "a.wav", "duration": 2.0, "qa_score": 0.68, "qa_reasons": ["pitch_spike"]}]
+        fake_w.kwargs = {"speed": 1.05}
+        fake_w.synced_srt_path = "a.srt"
+        fake_w.pause_duration = 0.2
+        fake_w.qa_warnings = [{"seq": 1, "score": 0.68, "reasons": ["pitch_spike"]}]
+        self.wf._update_qa_review_from_worker(fake_w)
+        self.assertTrue(self.wf.btn_qa_review.isEnabled())
+        self.assertIn("1 Câu QA", self.wf.btn_qa_review.text())
+        self.wf._reset_qa_review_state()
+        self.assertFalse(self.wf.btn_qa_review.isEnabled())
+        self.assertEqual(self.wf._last_generated_records, [])
 
         # Verify Auto-QA UI toggle default & workflow persistence
         self.assertTrue(self.wf.chk_auto_qa.isChecked())

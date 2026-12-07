@@ -133,7 +133,7 @@ class TestNonVerbal(unittest.TestCase):
         self.assertIn("hạ Liverpool ba không tại Stamford Bridge", processed)
         self.assertIn("Bukayo Saka, Antoine Semenyo, Estevao, Joshua Kimmik, Michael Olisay và Lamothe", processed)
         self.assertIn("rút ngắn một ba trước Manchester United", processed)
-        self.assertIn("sơ đồ bốn-hai-ba-một trước trận gặp RB Leipzig", processed)
+        self.assertIn("sơ đồ bốn-hai-ba-một trước trận gặp RB Lipezig", processed)
         self.assertIn("một nghìn bàn đúng mười hai bàn trước sân một trăm nghìn chỗ vào tháng tư cùng lứa U mười bốn nữ", processed)
         self.assertIn("Sangare, Lisandro Martinez và Dushan Vlahovich đều đá chính với giá sáu mươi triệu ơ-rô", processed)
         self.assertNotIn("Roméo", processed)

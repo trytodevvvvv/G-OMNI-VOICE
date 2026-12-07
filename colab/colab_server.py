@@ -625,7 +625,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.08-gomnivoice-vn-en-v5"
+SERVER_BUILD_VERSION = "2026.12.08-gomnivoice-vn-en-v6"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Colab Server")
 
 class SynthesisRequest(BaseModel):
@@ -973,7 +973,7 @@ _QA_VN_NUM_WORDS = {
 }
 _QA_KEY_PROPER_TERMS = {
     "arsenal", "tottenham", "manchester", "united", "city", "liverpool", "chelsea",
-    "barcelona", "madrid", "bayern", "munich", "dortmund", "leverkusen", "leipzig",
+    "barcelona", "madrid", "bayern", "munich", "dortmund", "leverkusen", "leipzig", "lipezig",
     "milan", "napoli", "juventus", "inter", "everton", "brentford", "newcastle",
     "sunderland", "brighton", "fulham", "wolverhampton", "nottingham", "atletico",
     "sevilla", "valencia", "villarreal", "benfica", "porto", "ajax", "lazio",
@@ -992,8 +992,12 @@ _QA_PROPER_ALIASES = {
     "dortmund": ("dortmund", "dotmund", "dortmun", "docmun"),
     "milan": ("milan", "mi lan"),
     "tottenham": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
+    "tottnum": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
     "gtech": ("gtech", "g-tech", "g tech", "gi tech", "ghi tech", "ghitech", "gitec", "gitek", "chi tech", "di tech"),
     "derby": ("derby", "darby", "daby", "dabi", "dac bi", "dacbi", "dap bi", "dapbi", "dep bi", "depbi", "đơ bi", "đơ-bi", "đáp bi", "đép bi"),
+    "darby": ("derby", "darby", "daby", "dabi", "dac bi", "dacbi", "dap bi", "dapbi", "dep bi", "depbi", "đơ bi", "đơ-bi", "đáp bi", "đép bi"),
+    "leipzig": ("leipzig", "lipezig", "laipzig", "laipzich", "lép xích", "lai xích", "laip xích"),
+    "lipezig": ("leipzig", "lipezig", "laipzig", "laipzich", "lép xích", "lai xích", "laip xích"),
 }
 _QA_DRAW_SCORE_MAP = {
     "không": ("không", "0"),
@@ -1237,6 +1241,73 @@ def _qa_transcribe_batch(audios: list, sr: int, is_vi_flags: list, texts: list) 
             results[idx] = _qa_transcribe_clip(audios[idx], sr, is_vi=True)
         return results
 
+def _qa_detect_pitch_glitches(audio: np.ndarray, sr: int) -> dict:
+    """Layer 1b (~7ms/clip): Bắt lỗi nhảy cao độ đột ngột kiểu răng cưa (F0 Pitch Spike)."""
+    if audio is None or sr < 8000:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    y = np.squeeze(audio)
+    if y.ndim > 1:
+        y = np.mean(y, axis=0)
+    y = np.asarray(y, dtype=np.float32)
+    hop = max(1, int(0.025 * sr))
+    win = max(1, int(0.040 * sr))
+    if y.size < win * 12:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    n_f = (y.size - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(y, shape=(n_f, win), strides=(y.strides[0] * hop, y.strides[0]))
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    p90_rms = float(np.percentile(rms, 90))
+    if p90_rms < 1e-3:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    active_idx = np.where(rms >= max(0.025, p90_rms * 0.28))[0]
+    if active_idx.size < 10:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    af = frames[active_idx] - np.mean(frames[active_idx], axis=1, keepdims=True)
+    n_fft = 1 << int(np.ceil(np.log2(win * 2)))
+    spec = np.fft.rfft(af, n=n_fft, axis=1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :win]
+    denom = ac[:, 0:1]
+    valid_e = denom[:, 0] > 1e-9
+    ac[valid_e] /= denom[valid_e]
+    min_lag = max(2, int(sr / 380.0))
+    max_lag = min(win - 1, int(sr / 75.0))
+    if max_lag <= min_lag + 2:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    sub = ac[:, min_lag:max_lag]
+    pk_rel = np.argmax(sub, axis=1)
+    pk_val = sub[np.arange(sub.shape[0]), pk_rel]
+    voiced = valid_e & (pk_val >= 0.58)
+    if int(np.sum(voiced)) < 10:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    f0 = sr / (min_lag + pk_rel[voiced]).astype(np.float32)
+    times = active_idx[voiced] * (hop / float(sr))
+    f0_s = f0.copy()
+    if f0.size >= 3:
+        for k in range(1, f0.size - 1):
+            if (times[k] - times[k - 1] <= 0.08) and (times[k + 1] - times[k] <= 0.08):
+                f0_s[k] = float(np.median(f0[k - 1 : k + 2]))
+    med = float(np.median(f0_s))
+    if med < 75.0:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+    p95 = float(np.percentile(f0_s, 95))
+    ratio_p95 = p95 / med
+    hi = f0_s > (med * 1.68)
+    sustained_hi = sum(1 for k in range(f0_s.size - 1) if hi[k] and hi[k + 1] and (times[k + 1] - times[k] <= 0.08))
+    hi_t = times[f0_s > (med * 1.55)]
+    lo_t = times[f0_s < (med * 0.72)]
+    swings = 0
+    if hi_t.size > 0 and lo_t.size > 0:
+        for ht in hi_t:
+            if np.any(np.abs(lo_t - ht) <= 0.65):
+                swings += 1
+    if (ratio_p95 >= 1.72 and sustained_hi >= 3 and swings >= 4) or (ratio_p95 >= 1.92 and sustained_hi >= 6):
+        return {
+            "passed": False,
+            "penalty": 0.32,
+            "reason": f"pitch_spike(p95={p95:.0f}Hz/{med:.0f}Hz,swings={swings})",
+        }
+    return {"passed": True, "penalty": 0.0, "reason": ""}
+
 def _qa_evaluate_clip(
     audio: np.ndarray,
     sr: int,
@@ -1248,6 +1319,10 @@ def _qa_evaluate_clip(
     l1 = _qa_detect_silence_glitches(audio, sr, expected_text)
     reasons = [l1["reason"]] if (not l1["passed"] and l1["reason"]) else []
     total_penalty = float(l1["penalty"])
+    l1b = _qa_detect_pitch_glitches(audio, sr)
+    if not l1b["passed"] and l1b["reason"]:
+        reasons.append(l1b["reason"])
+        total_penalty += float(l1b["penalty"])
     vn_recall = 1.0
     asr_txt = precomputed_asr
     if use_asr and is_vi and len((expected_text or "").strip()) >= 12:
@@ -1264,7 +1339,9 @@ def _qa_evaluate_clip(
     retry_hint = "ok" if passed else "resynthesize"
     return {"passed": passed, "score": score, "vn_recall": vn_recall, "retry_hint": retry_hint, "reasons": reasons}
 
-def _qa_retry_pos_temp(base_pt: float, retry_round: int) -> float:
+def _qa_retry_pos_temp(base_pt: float, retry_round: int, reasons: Optional[list] = None) -> float:
+    if any(str(r).startswith("pitch_spike") for r in (reasons or [])):
+        return {1: 1.15, 2: 1.0, 3: 0.9}.get(retry_round, 1.0)
     if retry_round == 1:
         return round(max(1.0, min(1.5, base_pt - 0.3)), 2)
     if retry_round == 2:
@@ -1429,7 +1506,11 @@ def _smart_chunk_language(text: str, requested_lang: Optional[str]) -> Optional[
         low = tok.lower()
         if low in _SMART_VN_SAFE_PLAIN:
             continue
-        if len(tok) >= 2 and (_SMART_FOREIGN_HINT_RE.search(low) or tok.isupper()):
+        if len(tok) >= 2 and (
+            _SMART_FOREIGN_HINT_RE.search(low)
+            or tok.isupper()
+            or any(len(re.findall(r"[aeiouy]+", part)) >= 2 for part in re.split(r"[-']", low) if part)
+        ):
             return None
     return "Vietnamese"
 
@@ -1511,7 +1592,7 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                             t_shift=req.t_shift,
                             layer_penalty_factor=req.layer_penalty_factor,
                             class_temperature=0.0,
-                            position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_r),
+                            position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_r, qa_b.get("reasons", [])),
                             denoise=req.denoise,
                             audio_chunk_threshold=300.0,
                             audio_chunk_duration=300.0,
@@ -1555,13 +1636,14 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                         if not failed_c:
                             break
                         next_fc = []
+                        all_fc_reasons = [r for _, _, q_item, _ in failed_c for r in q_item.get("reasons", [])]
                         retry_cfg = OmniVoiceGenerationConfig(
                             num_step=req.num_step,
                             guidance_scale=req.guidance_scale,
                             t_shift=req.t_shift,
                             layer_penalty_factor=req.layer_penalty_factor,
                             class_temperature=0.0,
-                            position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_r),
+                            position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_r, all_fc_reasons),
                             denoise=req.denoise,
                             audio_chunk_threshold=300.0,
                             audio_chunk_duration=300.0,
@@ -2038,13 +2120,14 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         break
                     sample_reasons = ", ".join(r["reasons"][0] for _, r, _ in failed_queue[:3] if r["reasons"])
                     print(f"🛡️ [Auto-QA] Vòng {retry_round}: phát hiện {len(failed_queue)} câu lỗi ({sample_reasons}) -> tự động đọc lại...")
+                    batch_reasons = [r for _, qa_p, _ in failed_queue for r in qa_p.get("reasons", [])]
                     retry_cfg = OmniVoiceGenerationConfig(
                         num_step=req.num_step,
                         guidance_scale=req.guidance_scale,
                         t_shift=req.t_shift,
                         layer_penalty_factor=req.layer_penalty_factor,
                         class_temperature=0.0,
-                        position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_round),
+                        position_temperature=_qa_retry_pos_temp(float(req.position_temperature), retry_round, batch_reasons),
                         denoise=req.denoise,
                         audio_chunk_threshold=300.0,
                         audio_chunk_duration=300.0,

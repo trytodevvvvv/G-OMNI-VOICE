@@ -1137,6 +1137,42 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.lbl_overall_val.setText(f"{percent}%")
         self.status_updated.emit(self.workflow_id, "running", f"{percent}%")
 
+    def _reset_qa_review_state(self):
+        """Xóa trạng thái QA của kịch bản cũ ngay khi bắt đầu gen kịch bản mới."""
+        self._last_generated_records = []
+        self._last_synth_kwargs = {}
+        self._last_synced_srt_path = ""
+        self._last_pause_sec = 0.0
+        if hasattr(self, "btn_qa_review"):
+            self.btn_qa_review.setEnabled(False)
+            self.btn_qa_review.setText("🛡️ Duyệt Câu Lỗi (QA)")
+            self.btn_qa_review.setStyleSheet("")
+
+    def _update_qa_review_from_worker(self, worker):
+        """Nạp danh sách câu vừa gen xong (từ Tạo Giọng hoặc Hàng Chờ .txt) vào nút Duyệt QA."""
+        if worker is None:
+            return
+        gen_records = getattr(worker, "generated_records", []) or []
+        synced_srt = getattr(worker, "synced_srt_path", "") or ""
+        qa_warnings = getattr(worker, "qa_warnings", []) or []
+        if not gen_records:
+            return
+        self._last_generated_records = list(gen_records)
+        self._last_synth_kwargs = dict(getattr(worker, "kwargs", {}) or {})
+        self._last_synced_srt_path = synced_srt
+        self._last_pause_sec = float(getattr(worker, "pause_duration", 0.0) or 0.0)
+        if hasattr(self, "btn_qa_review"):
+            self.btn_qa_review.setEnabled(True)
+            if qa_warnings:
+                self.btn_qa_review.setText(f"🛡️ Sửa {len(qa_warnings)} Câu QA")
+                self.btn_qa_review.setStyleSheet(
+                    "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
+                    "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
+                )
+            else:
+                self.btn_qa_review.setText(f"🛡️ Duyệt {len(gen_records)} Câu")
+                self.btn_qa_review.setStyleSheet("")
+
     def open_qa_review_dialog(self, checked: bool = False):
         if not self._last_generated_records:
             QMessageBox.information(self, "Duyệt Câu (QA)", "Chưa có danh sách câu tách lẻ nào trong phiên hiện tại.")
@@ -1167,25 +1203,10 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                 QMessageBox.critical(self.window(), f"❌ Thất Bại · {self.workflow_name}", f"[{self.workflow_name}] Gặp lỗi khi tạo giọng:\n{error}")
         else:
             gen_files = getattr(self.synth_worker, "generated_files", []) if hasattr(self, "synth_worker") else []
-            gen_records = getattr(self.synth_worker, "generated_records", []) if hasattr(self, "synth_worker") else []
             synced_srt = getattr(self.synth_worker, "synced_srt_path", "") if hasattr(self, "synth_worker") else ""
             qa_warnings = getattr(self.synth_worker, "qa_warnings", []) if hasattr(self, "synth_worker") else []
-            if gen_records:
-                self._last_generated_records = list(gen_records)
-                self._last_synth_kwargs = dict(getattr(self.synth_worker, "kwargs", {}) or {})
-                self._last_synced_srt_path = synced_srt
-                self._last_pause_sec = float(getattr(self.synth_worker, "pause_duration", 0.0) or 0.0)
-                if hasattr(self, "btn_qa_review"):
-                    self.btn_qa_review.setEnabled(True)
-                    if qa_warnings:
-                        self.btn_qa_review.setText(f"🛡️ Sửa {len(qa_warnings)} Câu QA")
-                        self.btn_qa_review.setStyleSheet(
-                            "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
-                            "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
-                        )
-                    else:
-                        self.btn_qa_review.setText(f"🛡️ Duyệt {len(gen_records)} Câu")
-                        self.btn_qa_review.setStyleSheet("")
+            if hasattr(self, "synth_worker"):
+                self._update_qa_review_from_worker(self.synth_worker)
             if synced_srt:
                 self.log(f"📝 [SRT] Đã tự động xuất phụ đề khớp từng mili-giây: {os.path.basename(synced_srt)}")
             qa_summary_note = ""

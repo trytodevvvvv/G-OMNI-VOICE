@@ -38,7 +38,7 @@ _VN_COMMON_ASCII = {
 # "Tottenham" -> "tốt Ammoud", "Euro" -> "URZO"), Layer 2 catches and forces a retry.
 _QA_KEY_PROPER_TERMS = {
     "arsenal", "tottenham", "manchester", "united", "city", "liverpool", "chelsea",
-    "barcelona", "madrid", "bayern", "munich", "milan", "napoli", "juventus", "inter",
+    "barcelona", "madrid", "bayern", "munich", "leipzig", "lipezig", "milan", "napoli", "juventus", "inter",
     "everton", "brentford", "newcastle", "sunderland", "atletico", "sevilla", "valencia",
     "benfica", "porto", "ajax", "lazio", "atalanta", "roma", "fiorentina", "celtic",
     "london", "paris", "euro", "champions", "bundesliga", "serie", "liga", "emirates",
@@ -56,6 +56,8 @@ _QA_PROPER_ALIASES = {
     "tottnum": ("tottenham", "totenham", "tottnum", "totnum", "totnem", "tót ten ham", "tót nâm"),
     "derby": ("derby", "darby", "daby", "dabi", "đơ bi", "đơ-bi"),
     "darby": ("derby", "darby", "daby", "dabi", "đơ bi", "đơ-bi"),
+    "leipzig": ("leipzig", "lipezig", "laipzig", "laipzich", "lép xích", "lai xích", "laip xích"),
+    "lipezig": ("leipzig", "lipezig", "laipzig", "laipzich", "lép xích", "lai xích", "laip xích"),
 }
 _QA_DRAW_SCORE_MAP = {
     "không": ("không", "0"),
@@ -352,6 +354,112 @@ def score_asr_transcript(expected_text: str, asr_text: str) -> Dict[str, object]
     }
 
 
+def detect_pitch_spike_glitches(audio: np.ndarray, sr: int) -> Dict[str, object]:
+    """
+    Layer 1b (Ultra-fast pure-NumPy FFT F0 Pitch-Spike Detector, ~7ms/clip):
+    Catches abnormal rollercoaster pitch swings (e.g. sudden F0 jump to >1.72x median
+    paired with deep drop <0.72x within 0.65s) or severe sustained high-pitch spikes
+    (>1.92x median) without false positives on expressive normal Vietnamese tones.
+    """
+    if audio is None or sr < 8000:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    y = np.squeeze(audio)
+    if y.ndim > 1:
+        y = np.mean(y, axis=0)
+    y = np.asarray(y, dtype=np.float32)
+
+    hop = max(1, int(0.025 * sr))
+    win = max(1, int(0.040 * sr))
+    if y.size < win * 12:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    n_f = (y.size - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(
+        y, shape=(n_f, win), strides=(y.strides[0] * hop, y.strides[0])
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    p90_rms = float(np.percentile(rms, 90))
+    if p90_rms < 1e-3:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    active_idx = np.where(rms >= max(0.025, p90_rms * 0.28))[0]
+    if active_idx.size < 10:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    af = frames[active_idx] - np.mean(frames[active_idx], axis=1, keepdims=True)
+    n_fft = 1 << int(np.ceil(np.log2(win * 2)))
+    spec = np.fft.rfft(af, n=n_fft, axis=1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :win]
+    denom = ac[:, 0:1]
+    valid_e = denom[:, 0] > 1e-9
+    ac[valid_e] /= denom[valid_e]
+
+    min_lag = max(2, int(sr / 380.0))
+    max_lag = min(win - 1, int(sr / 75.0))
+    if max_lag <= min_lag + 2:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    sub = ac[:, min_lag:max_lag]
+    pk_rel = np.argmax(sub, axis=1)
+    pk_val = sub[np.arange(sub.shape[0]), pk_rel]
+    voiced = valid_e & (pk_val >= 0.58)
+    if int(np.sum(voiced)) < 10:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    f0 = sr / (min_lag + pk_rel[voiced]).astype(np.float32)
+    times = active_idx[voiced] * (hop / float(sr))
+
+    # 3-point median filter on consecutive voiced frames to suppress 1-frame harmonic artifacts
+    f0_s = f0.copy()
+    if f0.size >= 3:
+        for k in range(1, f0.size - 1):
+            if (times[k] - times[k - 1] <= 0.08) and (times[k + 1] - times[k] <= 0.08):
+                f0_s[k] = float(np.median(f0[k - 1 : k + 2]))
+
+    med = float(np.median(f0_s))
+    if med < 75.0:
+        return {"passed": True, "penalty": 0.0, "reason": ""}
+
+    p95 = float(np.percentile(f0_s, 95))
+    ratio_p95 = p95 / med
+
+    hi = f0_s > (med * 1.68)
+    sustained_hi = sum(
+        1 for k in range(f0_s.size - 1)
+        if hi[k] and hi[k + 1] and (times[k + 1] - times[k] <= 0.08)
+    )
+
+    hi_t = times[f0_s > (med * 1.55)]
+    lo_t = times[f0_s < (med * 0.72)]
+    swings = 0
+    if hi_t.size > 0 and lo_t.size > 0:
+        for ht in hi_t:
+            if np.any(np.abs(lo_t - ht) <= 0.65):
+                swings += 1
+
+    if (ratio_p95 >= 1.72 and sustained_hi >= 3 and swings >= 4) or (
+        ratio_p95 >= 1.92 and sustained_hi >= 6
+    ):
+        return {
+            "passed": False,
+            "penalty": 0.32,
+            "reason": f"pitch_spike(p95={p95:.0f}Hz/{med:.0f}Hz,swings={swings})",
+            "median_f0": round(med, 1),
+            "p95_f0": round(p95, 1),
+            "ratio_p95": round(ratio_p95, 2),
+        }
+
+    return {
+        "passed": True,
+        "penalty": 0.0,
+        "reason": "",
+        "median_f0": round(med, 1),
+        "p95_f0": round(p95, 1),
+        "ratio_p95": round(ratio_p95, 2),
+    }
+
+
 def evaluate_audio_qa(
     audio: np.ndarray,
     sr: int,
@@ -359,7 +467,7 @@ def evaluate_audio_qa(
     asr_text: Optional[str] = None,
 ) -> Dict[str, object]:
     """
-    Unified 2-layer Auto-QA evaluation.
+    Unified multi-layer Auto-QA evaluation (Silence Glitches + F0 Pitch Spike + Whisper ASR).
     Returns: passed, score (0..1), retry_hint ('ok' | 'resynthesize'), reasons.
     """
     l1 = detect_internal_silence_glitches(audio, sr, expected_text)
@@ -367,6 +475,11 @@ def evaluate_audio_qa(
     total_penalty = float(l1["penalty"])
     if not l1["passed"] and l1["reason"]:
         reasons.append(str(l1["reason"]))
+
+    l1b = detect_pitch_spike_glitches(audio, sr)
+    if not l1b["passed"] and l1b["reason"]:
+        reasons.append(str(l1b["reason"]))
+        total_penalty += float(l1b["penalty"])
 
     vn_recall = 1.0
     if asr_text is not None:

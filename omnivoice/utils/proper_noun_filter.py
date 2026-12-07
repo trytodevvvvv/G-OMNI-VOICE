@@ -58,6 +58,11 @@ EUROPEAN_PROPER_NOUN_RESPELLING: Dict[str, str] = {
     "Füllkrug": "Fullkrug",
     "Mainz 05": "Mynts không năm",
     "Mainz": "Mynts",
+    "RB Leipzig": "RB Lipezig",
+    "Leipzig": "Lipezig",
+    "Eintracht Frankfurt": "Aintrakht Frankfurt",
+    "Freiburg": "Fryburg",
+    "Heidenheim": "Hydenhyme",
     "Wolfsburg": "Volfsburg",
     "Mönchengladbach": "Monchengladbach",
     "Gladbach": "Gladbak",
@@ -527,6 +532,7 @@ def detect_embedded_foreign_terms(text: str) -> List[str]:
         if len(tok) >= 2 and (
             _FOREIGN_EMBEDDED_HINT_RE.search(low)
             or (tok.isupper() and len(tok) >= 2)
+            or any(len(re.findall(r"[aeiouy]+", part)) >= 2 for part in re.split(r"[-']", low) if part)
         ):
             seen.add(low)
             found.append(tok)

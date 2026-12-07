@@ -714,6 +714,8 @@ class VoiceCloneTabMixin:
 
         kwargs = self._build_clone_synthesis_kwargs(voices_dir, voice_name)
 
+        if hasattr(self, "_reset_qa_review_state"):
+            self._reset_qa_review_state()
         self.set_controls_enabled(False)
         self.btn_stop.setEnabled(True)
         
@@ -1005,6 +1007,8 @@ class VoiceCloneTabMixin:
 
         kwargs = self._build_clone_synthesis_kwargs(voices_dir, voice_name)
 
+        if hasattr(self, "_reset_qa_review_state"):
+            self._reset_qa_review_state()
         self.lbl_overall.setText(f"Queue [{next_idx + 1}/{len(self.script_queue)}]: {item['filename']}...")
         self.progress_overall.setValue(5)
         self.status_updated.emit(self.workflow_id, "running", f"Queue {next_idx + 1}/{len(self.script_queue)}")
@@ -1063,6 +1067,8 @@ class VoiceCloneTabMixin:
             out_file = os.path.join(out_folder, f"{base_name}.wav")
             gen_files = getattr(self.queue_worker, "generated_files", []) if hasattr(self, "queue_worker") else []
             qa_warnings = getattr(self.queue_worker, "qa_warnings", []) if hasattr(self, "queue_worker") else []
+            if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
+                self._update_qa_review_from_worker(self.queue_worker)
             if qa_warnings:
                 warn_items_str = ", ".join(
                     f"#{w['seq']} ({','.join(w.get('reasons', [])[:2])})"
