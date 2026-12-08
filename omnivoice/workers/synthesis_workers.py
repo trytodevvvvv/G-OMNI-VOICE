@@ -10,6 +10,7 @@ import soundfile as sf
 from PySide6.QtCore import QThread, Signal
 
 from omnivoice.utils.text import _split_into_sentences
+from omnivoice.utils.non_verbal import split_script_with_pauses
 from omnivoice.utils.voice_utils import sanitize_instruct_input
 from omnivoice.utils.colab_client import get_colab_batch_size
 from omnivoice.utils.audio_mastering import apply_youtube_broadcast_mastering, write_synchronized_srt
@@ -92,6 +93,68 @@ class SynthesisWorker(QThread):
                 all_sentences.append(ln)
         return all_sentences
 
+    @staticmethod
+    def parse_master_units(
+        text: str,
+        split_mode: str = "sentence",
+        sentence_pause: float = 0.35,
+        paragraph_pause: float = 0.52,
+    ) -> list:
+        """
+        Phân tách kịch bản cho chế độ 'Ghép 1 file tổng (Master)' thành danh sách (câu_đơn, khoảng_nghỉ_sau):
+        - Tách từng câu đơn hoàn chỉnh để mỗi câu đi 1 hơi qua Auto-QA 3 lớp (chống dồn chữ & nhảy cao độ).
+        - Bảo toàn chính xác thẻ [pause:Xs] và phân biệt nghỉ chuyển đoạn (\n\n) với nghỉ giữa câu.
+        """
+        if not text or not text.strip():
+            return []
+
+        blocks = split_script_with_pauses(text)
+        units = []
+        for b_idx, (blk_text, blk_pause) in enumerate(blocks):
+            if not blk_text or not blk_text.strip():
+                if units and blk_pause > 0:
+                    prev_t, prev_p = units[-1]
+                    units[-1] = (prev_t, round(prev_p + blk_pause, 3))
+                continue
+
+            norm_blk = blk_text.replace("\r\n", "\n").replace("\r", "\n")
+            paras = [p.strip() for p in re.split(r"\n\s*\n+", norm_blk) if p.strip()]
+            if not paras:
+                paras = [norm_blk.strip()]
+
+            blk_units = []
+            for p_idx, para in enumerate(paras):
+                lines = [ln.strip() for ln in para.split("\n") if ln.strip()]
+                para_sents = []
+                for ln in lines:
+                    m = re.match(r'^(?:\[\s*#?\d+\s*\]|#\d+\s*[:\-]?|\d+\s*[:\-])\s*(.*)$', ln)
+                    content = m.group(1).strip() if m and m.group(1).strip() else ln
+                    if not content:
+                        continue
+                    if split_mode == "line":
+                        para_sents.append(content)
+                    else:
+                        sents = _split_into_sentences(content)
+                        para_sents.extend(sents if sents else [content])
+                for s_idx, sent in enumerate(para_sents):
+                    is_last_in_para = (s_idx == len(para_sents) - 1)
+                    is_last_para = (p_idx == len(paras) - 1)
+                    if is_last_in_para and not is_last_para:
+                        p_after = float(paragraph_pause)
+                    elif not is_last_in_para:
+                        p_after = float(sentence_pause)
+                    else:
+                        p_after = float(sentence_pause)
+                    blk_units.append([sent, p_after])
+
+            if blk_units:
+                if blk_pause > 0:
+                    blk_units[-1][1] = float(blk_pause)
+                elif b_idx == len(blocks) - 1:
+                    blk_units[-1][1] = 0.0
+                units.extend((u_t, u_p) for u_t, u_p in blk_units)
+        return units
+
     def run(self):
         try:
             if self.voice_path and "voice_clone_prompt" not in self.kwargs:
@@ -100,8 +163,16 @@ class SynthesisWorker(QThread):
                 prompt = torch.load(self.voice_path, map_location="cpu", weights_only=False)
                 self.kwargs["voice_clone_prompt"] = prompt
 
-            # Chế độ 1: Chỉ xuất 1 file tổng (Master) truyền thống
-            if not self.split_files:
+            prompt_obj = self.kwargs.get("voice_clone_prompt")
+            use_sentence_master = (
+                not self.split_files
+                and self.merge_master
+                and hasattr(self.colab_client, "generate_studio_batch")
+                and prompt_obj is not None
+            )
+
+            # Chế độ 1 Fallback: Khi chưa có voice_clone_prompt hoặc client cũ chưa hỗ trợ batch câu đơn
+            if not self.split_files and not use_sentence_master:
                 self.progress.emit(15, "Connecting", "Sending request to Colab GPU...")
                 self.progress.emit(35, "Synthesizing", "Colab GPU generating audio...")
 
@@ -116,20 +187,44 @@ class SynthesisWorker(QThread):
                 self.finished.emit(waveform, sr, "")
                 return
 
-            # Chế độ 2: Tách lẻ từng file voice (kèm hoặc không kèm ghép file tổng Master)
-            segments = self.parse_text_segments(self.text, split_mode=self.split_mode)
+            # Chế độ 2 & Chế độ 1 Nâng Cấp (Sentence-First Master):
+            # Mỗi câu đi 1 hơi độc lập qua Auto-QA 3 lớp + Mastering -14 LUFS rồi mới ghép Master sạch!
+            if not self.split_files:
+                master_units = self.parse_master_units(
+                    self.text,
+                    split_mode=self.split_mode,
+                    sentence_pause=0.35,
+                    paragraph_pause=0.52,
+                )
+                segments = [u[0] for u in master_units]
+                segment_pauses = [u[1] for u in master_units]
+            else:
+                segments = self.parse_text_segments(self.text, split_mode=self.split_mode)
+                segment_pauses = [
+                    (self.pause_duration if self.merge_master else 0.0)
+                    for _ in segments
+                ]
+                if segment_pauses:
+                    segment_pauses[-1] = 0.0
+
             if not segments:
-                raise ValueError("Không tìm thấy nội dung văn bản hợp lệ để tách file.")
+                raise ValueError("Không tìm thấy nội dung văn bản hợp lệ để tổng hợp.")
 
             if self.output_dir:
                 os.makedirs(self.output_dir, exist_ok=True)
+            qa_seg_dir = ""
+            if self.output_dir:
+                if self.split_files:
+                    qa_seg_dir = self.output_dir
+                else:
+                    qa_seg_dir = os.path.join(self.output_dir, ".qa_master_parts")
+                    os.makedirs(qa_seg_dir, exist_ok=True)
 
             raw_vname = self.voice_name.strip() or (
                 os.path.splitext(os.path.basename(self.voice_path))[0] if self.voice_path else "voice"
             )
             clean_name = re.sub(r'[^\w\-_\.]', '_', raw_vname.strip()) or "voice"
 
-            prompt_obj = self.kwargs.get("voice_clone_prompt")
             voices_prompts = {"clone_voice": prompt_obj} if prompt_obj is not None else {}
             speed_val = float(self.kwargs.get("speed", 1.0))
             base_inst = self.kwargs.get("instruct")
@@ -149,10 +244,11 @@ class SynthesisWorker(QThread):
                 batch_segs = segments[b_start:b_end]
                 pct = int(10 + (b_start / total_segments) * 82)
                 first_prev = batch_segs[0][:28] + ("..." if len(batch_segs[0]) > 28 else "")
+                mode_tag = "Master Auto-QA" if not self.split_files else f"Batch {len(batch_segs)}"
                 self.progress.emit(
                     pct,
                     "Synthesizing",
-                    f'[Colab GPU · Batch {len(batch_segs)}] Câu {b_start + 1}..{b_end}/{total_segments}: "{first_prev}"'
+                    f'[Colab GPU · {mode_tag}] Câu {b_start + 1}..{b_end}/{total_segments}: "{first_prev}"'
                 )
 
                 qa_by_seq = {}
@@ -196,6 +292,7 @@ class SynthesisWorker(QThread):
                     idx = b_start + offset
                     global_seq = idx + 1
                     seg_text_orig = batch_segs[offset] if offset < len(batch_segs) else ""
+                    pause_after = float(segment_pauses[idx]) if idx < len(segment_pauses) else 0.0
                     if sr:
                         sampling_rate = sr
                     if len(audio_np.shape) > 1:
@@ -210,15 +307,16 @@ class SynthesisWorker(QThread):
                     audio_save = np.clip(audio_float * 32767.0, -32768, 32767).astype(np.int16)
 
                     file_path = ""
-                    if self.output_dir:
-                        if self.naming_format == "seq_name_turn":
+                    if qa_seg_dir:
+                        if self.split_files and self.naming_format == "seq_name_turn":
                             filename = f"{global_seq:03d}_{clean_name}_{global_seq}.wav"
                         else:
                             filename = f"{clean_name}_{global_seq}.wav"
-                        file_path = os.path.join(self.output_dir, filename)
+                        file_path = os.path.join(qa_seg_dir, filename)
                         sf.write(file_path, audio_save, sampling_rate)
-                        self.generated_files.append(file_path)
-                        self.segment_done.emit(global_seq, file_path)
+                        if self.split_files:
+                            self.generated_files.append(file_path)
+                            self.segment_done.emit(global_seq, file_path)
 
                     qa_info = qa_by_seq.get(global_seq)
                     self.generated_records.append({
@@ -226,14 +324,15 @@ class SynthesisWorker(QThread):
                         "text": seg_text_orig,
                         "path": file_path,
                         "duration": round(float(audio_float.size) / float(sampling_rate), 4) if sampling_rate > 0 else 0.0,
+                        "pause_after": pause_after,
                         "qa_score": float(qa_info["score"]) if qa_info else 1.0,
                         "qa_reasons": list(qa_info["reasons"]) if qa_info else [],
                     })
 
                     if self.merge_master:
                         audio_pieces.append(audio_float)
-                        if idx < total_segments - 1 and self.pause_duration > 0:
-                            silence_samples = int(self.pause_duration * sampling_rate)
+                        if idx < total_segments - 1 and pause_after > 0:
+                            silence_samples = int(pause_after * sampling_rate)
                             if silence_samples > 0:
                                 audio_pieces.append(np.zeros(silence_samples, dtype=np.float32))
 

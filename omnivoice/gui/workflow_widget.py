@@ -433,6 +433,7 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self._last_synth_kwargs = {}
         self._last_synced_srt_path = ""
         self._last_pause_sec = 0.0
+        self._last_master_wav_path = ""
 
         grid.addWidget(self.lbl_overall, 0, 0)
         grid.addWidget(self.progress_overall, 0, 1)
@@ -1143,12 +1144,13 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self._last_synth_kwargs = {}
         self._last_synced_srt_path = ""
         self._last_pause_sec = 0.0
+        self._last_master_wav_path = ""
         if hasattr(self, "btn_qa_review"):
             self.btn_qa_review.setEnabled(False)
             self.btn_qa_review.setText("🛡️ Duyệt Câu Lỗi (QA)")
             self.btn_qa_review.setStyleSheet("")
 
-    def _update_qa_review_from_worker(self, worker):
+    def _update_qa_review_from_worker(self, worker, master_wav_path: str = ""):
         """Nạp danh sách câu vừa gen xong (từ Tạo Giọng hoặc Hàng Chờ .txt) vào nút Duyệt QA."""
         if worker is None:
             return
@@ -1161,6 +1163,7 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self._last_synth_kwargs = dict(getattr(worker, "kwargs", {}) or {})
         self._last_synced_srt_path = synced_srt
         self._last_pause_sec = float(getattr(worker, "pause_duration", 0.0) or 0.0)
+        self._last_master_wav_path = master_wav_path or ""
         if hasattr(self, "btn_qa_review"):
             self.btn_qa_review.setEnabled(True)
             if qa_warnings:
@@ -1183,6 +1186,7 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             synth_kwargs=self._last_synth_kwargs,
             synced_srt_path=self._last_synced_srt_path,
             pause_sec=self._last_pause_sec,
+            master_wav_path=self._last_master_wav_path,
             parent=self.window(),
         )
         dlg.exec()
@@ -1203,13 +1207,13 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                 QMessageBox.critical(self.window(), f"❌ Thất Bại · {self.workflow_name}", f"[{self.workflow_name}] Gặp lỗi khi tạo giọng:\n{error}")
         else:
             gen_files = getattr(self.synth_worker, "generated_files", []) if hasattr(self, "synth_worker") else []
+            gen_records = getattr(self.synth_worker, "generated_records", []) if hasattr(self, "synth_worker") else []
             synced_srt = getattr(self.synth_worker, "synced_srt_path", "") if hasattr(self, "synth_worker") else ""
             qa_warnings = getattr(self.synth_worker, "qa_warnings", []) if hasattr(self, "synth_worker") else []
-            if hasattr(self, "synth_worker"):
-                self._update_qa_review_from_worker(self.synth_worker)
             if synced_srt:
                 self.log(f"📝 [SRT] Đã tự động xuất phụ đề khớp từng mili-giây: {os.path.basename(synced_srt)}")
             qa_summary_note = ""
+            total_qa_c = len(gen_files) if gen_files else len(gen_records)
             if qa_warnings:
                 warn_items_str = ", ".join(
                     f"#{w['seq']} ({','.join(w.get('reasons', [])[:2])})"
@@ -1222,8 +1226,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                     f"\n\n⚠️ Auto-QA gợi ý nghe lại {len(qa_warnings)} câu:\n{warn_items_str}\n"
                     "👉 Bấm nút '🛡️ Sửa Câu QA' ở góc dưới phải để nghe & tạo lại riêng từng câu trong 2 giây!"
                 )
-            elif gen_files and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
-                self.log(f"🛡️ [Auto-QA] 100% ({len(gen_files)}/{len(gen_files)}) câu đã vượt qua kiểm duyệt sạch & chuẩn hóa -14 LUFS!")
+            elif total_qa_c and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
+                self.log(f"🛡️ [Auto-QA] 100% ({total_qa_c}/{total_qa_c}) câu đã vượt qua kiểm duyệt sạch & chuẩn hóa -14 LUFS!")
             out_folder = self.txt_output_wav.text().strip() or self.default_output_dir
             try:
                 os.makedirs(out_folder, exist_ok=True)
@@ -1234,6 +1238,9 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                     self.last_output_path = out_file
                 elif gen_files:
                     self.last_output_path = gen_files[0]
+
+                if hasattr(self, "synth_worker"):
+                    self._update_qa_review_from_worker(self.synth_worker, master_wav_path=out_file)
 
                 if gen_files and out_file:
                     self.log(f"✅ Tạo giọng thành công! Đã tách {len(gen_files)} file lẻ và lưu file tổng: {out_file}")
@@ -1254,13 +1261,18 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                         f"📁 Thư mục lưu:\n{out_folder}{qa_summary_note}"
                     )
                 elif out_file:
-                    self.log(f"✅ Tạo giọng thành công! Đã lưu: {out_file}")
+                    detail_msg = (
+                        f" (đã xử lý từng câu qua Auto-QA · {len(gen_records)} câu)"
+                        if gen_records
+                        else ""
+                    )
+                    self.log(f"✅ Tạo giọng thành công{detail_msg}! Đã lưu: {out_file}")
                     self.status_updated.emit(self.workflow_id, "done", os.path.basename(out_file))
                     QMessageBox.information(
                         self.window(),
                         f"🎉 Hoàn Thành · {self.workflow_name}",
-                        f"[{self.workflow_name}] Đã tạo âm thanh thành công!\n\n"
-                        f"📁 File đã lưu tại:\n{out_file}"
+                        f"[{self.workflow_name}] Đã tạo âm thanh thành công{detail_msg}!\n\n"
+                        f"📁 File đã lưu tại:\n{out_file}{qa_summary_note}"
                     )
             except Exception as e:
                 self.log(f"Lỗi lưu file: {e}")

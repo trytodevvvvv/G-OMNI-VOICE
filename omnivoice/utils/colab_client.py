@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.08-gomnivoice-vn-en-v6"
+EXPECTED_SERVER_VERSION = "2026.12.09-gomnivoice-vn-en-v7"
 _NON_VERBAL_MTIME = 0.0
 
 
@@ -514,10 +514,11 @@ class ColabClient:
         smart_trim_head: bool = True,
         smart_trim_tail: bool = True,
         normalize_rms: bool = True,
-        studio_mastering: bool = True
+        studio_mastering: bool = True,
+        separate_vocals: bool = True,
     ) -> dict:
         """
-        Send raw audio reference to Colab GPU for ASR transcription,
+        Send raw audio reference to Colab GPU for optional AI vocal isolation, ASR transcription,
         smart boundary trimming, studio vocal mastering, and RMS normalization.
         """
         if not self.is_configured():
@@ -540,10 +541,11 @@ class ColabClient:
             "smart_trim_head": smart_trim_head,
             "smart_trim_tail": smart_trim_tail,
             "normalize_rms": normalize_rms,
-            "studio_mastering": studio_mastering
+            "studio_mastering": studio_mastering,
+            "separate_vocals": bool(separate_vocals),
         }
 
-        resp = requests.post(url, json=payload, timeout=120)
+        resp = requests.post(url, json=payload, timeout=180)
         if resp.status_code != 200:
             raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
 
@@ -563,7 +565,8 @@ class ColabClient:
             "cutoff_head_sec": res_json.get("cutoff_head_sec", 0.0),
             "cutoff_tail_sec": res_json.get("cutoff_tail_sec", 0.0),
             "word_count": res_json.get("word_count", 0),
-            "studio_mastering_applied": res_json.get("studio_mastering_applied", studio_mastering)
+            "studio_mastering_applied": res_json.get("studio_mastering_applied", studio_mastering),
+            "vocals_separated": bool(res_json.get("vocals_separated", False)),
         }
 
     def create_voice(
@@ -575,7 +578,8 @@ class ColabClient:
         smart_trim_head: bool = True,
         smart_trim_tail: bool = True,
         normalize_rms: bool = True,
-        studio_mastering: bool = True
+        studio_mastering: bool = True,
+        separate_vocals: bool = True,
     ) -> tuple:
         """
         Extract Voice Clone Prompt on Colab GPU from a reference audio file.
@@ -601,10 +605,11 @@ class ColabClient:
             "smart_trim_head": smart_trim_head,
             "smart_trim_tail": smart_trim_tail,
             "normalize_rms": normalize_rms,
-            "studio_mastering": studio_mastering
+            "studio_mastering": studio_mastering,
+            "separate_vocals": bool(separate_vocals),
         }
 
-        resp = requests.post(url, json=payload, timeout=120)
+        resp = requests.post(url, json=payload, timeout=180)
         if resp.status_code != 200:
             raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
 

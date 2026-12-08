@@ -26,7 +26,7 @@ class VoiceCreateWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str, str)
 
-    def __init__(self, ref_audio, ref_text, voice_name, colab_client, smart_trim=True, smart_trim_head=True, smart_trim_tail=True, normalize_rms=True, studio_mastering=True, emotion_meta=None):
+    def __init__(self, ref_audio, ref_text, voice_name, colab_client, smart_trim=True, smart_trim_head=True, smart_trim_tail=True, normalize_rms=True, studio_mastering=True, separate_vocals=True, emotion_meta=None):
         super().__init__()
         self.ref_audio = ref_audio
         self.ref_text = ref_text
@@ -37,6 +37,7 @@ class VoiceCreateWorker(QThread):
         self.smart_trim_tail = smart_trim_tail
         self.normalize_rms = normalize_rms
         self.studio_mastering = studio_mastering
+        self.separate_vocals = separate_vocals
         self.emotion_meta = emotion_meta or {}
 
     def run(self):
@@ -56,7 +57,8 @@ class VoiceCreateWorker(QThread):
                 smart_trim_head=self.smart_trim_head,
                 smart_trim_tail=self.smart_trim_tail,
                 normalize_rms=self.normalize_rms,
-                studio_mastering=self.studio_mastering
+                studio_mastering=self.studio_mastering,
+                separate_vocals=self.separate_vocals,
             )
             import torch
             torch.save(prompt, voice_path)
@@ -66,6 +68,7 @@ class VoiceCreateWorker(QThread):
                 "voice_name": self.voice_name,
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "studio_mastering": bool(self.studio_mastering),
+                "separate_vocals": bool(self.separate_vocals),
                 "emotion_style_id": self.emotion_meta.get("style_id", "storytelling"),
                 "emotion_name": self.emotion_meta.get("style_name", "Tự nhiên & Truyền cảm"),
                 "instruct": self.emotion_meta.get("instruct", "")
@@ -87,7 +90,7 @@ class VoicePrepareWorker(QThread):
     finished = Signal(dict, str)     # (result_dict, error_msg)
     progress = Signal(int, str, str) # (percent, step_title, detail_msg)
 
-    def __init__(self, ref_audio_path, ref_text, auto_transcribe, smart_trim=True, smart_trim_head=True, smart_trim_tail=True, normalize_rms=True, studio_mastering=True, colab_client=None):
+    def __init__(self, ref_audio_path, ref_text, auto_transcribe, smart_trim=True, smart_trim_head=True, smart_trim_tail=True, normalize_rms=True, studio_mastering=True, separate_vocals=True, colab_client=None):
         super().__init__()
         self.ref_audio_path = ref_audio_path
         self.ref_text = ref_text
@@ -97,12 +100,18 @@ class VoicePrepareWorker(QThread):
         self.smart_trim_tail = smart_trim_tail
         self.normalize_rms = normalize_rms
         self.studio_mastering = studio_mastering
+        self.separate_vocals = separate_vocals
         self.colab_client = colab_client
 
     def run(self):
         try:
             self.progress.emit(20, "Tải âm thanh", "Đang gửi file âm thanh mẫu lên Colab GPU...")
-            self.progress.emit(50, "AI Xử lý", "Whisper AI nhận diện lời thoại & AI Studio Mastering...")
+            detail_msg = (
+                "AI Demucs tách nhạc nền + Whisper ASR + Studio Mastering..."
+                if self.separate_vocals
+                else "Whisper AI nhận diện lời thoại & AI Studio Mastering..."
+            )
+            self.progress.emit(50, "AI Xử lý", detail_msg)
             res = self.colab_client.smart_prepare_voice(
                 ref_audio_path=self.ref_audio_path,
                 ref_text=self.ref_text,
@@ -111,7 +120,8 @@ class VoicePrepareWorker(QThread):
                 smart_trim_head=self.smart_trim_head,
                 smart_trim_tail=self.smart_trim_tail,
                 normalize_rms=self.normalize_rms,
-                studio_mastering=self.studio_mastering
+                studio_mastering=self.studio_mastering,
+                separate_vocals=self.separate_vocals,
             )
             self.progress.emit(100, "Hoàn tất", "Đã chuẩn hóa âm thanh phòng thu và khớp lời thoại thành công!")
             self.finished.emit(res, "")

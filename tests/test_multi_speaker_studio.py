@@ -776,13 +776,19 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v6 handshake
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v7 handshake
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.08-gomnivoice-vn-en-v6")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v7")
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("demucs", colab_src)
+        self.assertIn("demucs", kaggle_src)
+        self.assertIn("_separate_vocals_from_music", colab_src)
+        self.assertIn("_separate_vocals_from_music", kaggle_src)
+        self.assertIn("pre_buffer_s=0.075", colab_src)
+        self.assertIn("pre_buffer_s=0.075", kaggle_src)
         self.assertIn("_qa_detect_pitch_glitches", colab_src)
         self.assertIn("_qa_detect_pitch_glitches", kaggle_src)
         self.assertIn('"g-group-ai-lab/g-omnivoice"', colab_src)
@@ -858,9 +864,11 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             if inst_val:
                 self.assertIn(inst_val, VALID_OMNIVOICE_INSTRUCTS)
 
-        # CreateVoiceDialog defaults emotion style to 'pure'
+        # CreateVoiceDialog defaults emotion style to 'pure' and separates vocals via Demucs by default
         dlg_cv = CreateVoiceDialog()
         self.assertEqual(dlg_cv.cb_emotion_style.currentData(), "pure")
+        self.assertTrue(hasattr(dlg_cv, "chk_separate_vocals"))
+        self.assertTrue(dlg_cv.chk_separate_vocals.isChecked())
         dlg_cv.close()
 
         # SRT and Multi-speaker tabs default Pos Temp to 3.00 and Class Temp to 0.00 (clean k2-fsa default)
@@ -911,6 +919,126 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
 
         self.assertIn("_wait_for_tunnel_ready", load_colab_run_script())
         self.assertIn("_wait_for_tunnel_ready", load_kaggle_run_script())
+
+    def test_v7_master_sentence_first_qa_and_vocal_isolation_payloads(self):
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from unittest.mock import MagicMock, patch
+        import omnivoice.utils.colab_client as cc_mod
+        from omnivoice.utils.colab_client import ColabClient
+        from omnivoice.utils.audio_mastering import stitch_master_from_records
+        from omnivoice.workers.synthesis_workers import SynthesisWorker
+
+        # 1. Verify ColabClient.smart_prepare_voice and create_voice send separate_vocals=True
+        with tempfile.TemporaryDirectory() as tmpd:
+            ref_wav = os.path.join(tmpd, "ref.wav")
+            sf.write(ref_wav, np.zeros(24000, dtype=np.float32), 24000)
+
+            client = ColabClient("https://unit-test.trycloudflare.com")
+            captured = []
+
+            def _fake_post(url, json=None, timeout=None):
+                captured.append((url, json))
+                r = MagicMock()
+                r.status_code = 200
+                if url.endswith("/smart_prepare_voice"):
+                    r.json.return_value = {
+                        "success": True,
+                        "ref_text": "Alo một hai ba",
+                        "clean_audio_base64": "",
+                        "original_duration": 1.0,
+                        "trimmed_duration": 0.9,
+                        "cutoff_removed_sec": 0.1,
+                        "word_count": 4,
+                        "vocals_separated": True,
+                    }
+                else:
+                    import torch, io, base64
+                    buf = io.BytesIO()
+                    torch.save({"ok": True}, buf)
+                    r.json.return_value = {
+                        "success": True,
+                        "voice_name": "test_v",
+                        "prompt_base64": base64.b64encode(buf.getvalue()).decode("utf-8"),
+                    }
+                return r
+
+            with patch.object(cc_mod.requests, "post", side_effect=_fake_post):
+                prep = client.smart_prepare_voice(ref_wav, separate_vocals=True)
+                self.assertTrue(prep["vocals_separated"])
+                client.create_voice(ref_wav, voice_name="test_v", separate_vocals=True)
+            self.assertEqual(len(captured), 2)
+            self.assertTrue(captured[0][1]["separate_vocals"])
+            self.assertTrue(captured[1][1]["separate_vocals"])
+
+            # 2. Verify Sentence-First Master SynthesisWorker routes paragraphs per-sentence through generate_studio_batch
+            import torch
+            pt_path = os.path.join(tmpd, "demo.pt")
+            torch.save({"dummy_prompt": True}, pt_path)
+            out_dir = os.path.join(tmpd, "master_out")
+            os.makedirs(out_dir, exist_ok=True)
+            fake_client = MagicMock()
+            fake_client.is_configured.return_value = True
+            batch_calls = []
+
+            def _fake_studio_batch(items, voices_dict, **kw):
+                batch_calls.append(items)
+                fake_client.last_batch_qa_warnings = [{"index": 1, "score": 0.72, "reasons": ["pitch_spike"]}]
+                res = []
+                for i, _it in enumerate(items):
+                    sig = np.full(24000, 0.12 if i == 0 else -0.12, dtype=np.float32)
+                    res.append((sig, 24000))
+                return res
+
+            fake_client.generate_studio_batch.side_effect = _fake_studio_batch
+            script = "Không ai ngờ cậu bé ấy đã vượt qua. Mẹ làm đầu bếp kiêm lao công nuôi bốn người con."
+            units = SynthesisWorker.parse_master_units(script, sentence_pause=0.35)
+            self.assertEqual(len(units), 2)
+
+            w = SynthesisWorker(
+                text=script,
+                kwargs={"auto_qa": True, "preprocess": False, "postprocess": False},
+                colab_client=fake_client,
+                voice_path=pt_path,
+                split_files=False,
+                merge_master=True,
+                output_dir=out_dir,
+                voice_name="demo",
+                pause_duration=0.35,
+                split_mode="sentence",
+            )
+            results = []
+            w.finished.connect(lambda wav, sr, err: results.append((wav, sr, err)))
+            w.run()
+
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0]), 2)
+            fake_client.generate.assert_not_called()
+            self.assertEqual(len(results), 1)
+            wav_master, sr_master, err_msg = results[0]
+            self.assertEqual(err_msg, "")
+            self.assertEqual(sr_master, 24000)
+            self.assertGreater(len(wav_master), 48000)
+            self.assertEqual(len(w.generated_files), 0)
+            self.assertEqual(len(w.generated_records), 2)
+            self.assertEqual(len(w.qa_warnings), 1)
+            self.assertTrue(os.path.exists(w.synced_srt_path))
+            self.assertTrue(all(".qa_master_parts" in r["path"] for r in w.generated_records))
+            root_wavs = [f for f in os.listdir(out_dir) if f.lower().endswith(".wav")]
+            self.assertEqual(root_wavs, [])
+
+            # 3. Verify stitch_master_from_records re-renders master cleanly after QA segment replacement
+            master_wav = os.path.join(out_dir, "clone_master.wav")
+            sf.write(master_wav, wav_master, sr_master)
+            new_seg = np.ones(12000, dtype=np.float32) * 0.25
+            sf.write(w.generated_records[0]["path"], new_seg, 24000)
+            w.generated_records[0]["duration"] = 0.5
+            re_path = stitch_master_from_records(w.generated_records, master_wav, default_pause_sec=0.35)
+            self.assertEqual(re_path, master_wav)
+            re_wav, re_sr = sf.read(master_wav)
+            self.assertEqual(re_sr, 24000)
+            self.assertEqual(len(re_wav), int(12000 + round(0.35 * 24000) + 24000))
 
 
 if __name__ == "__main__":

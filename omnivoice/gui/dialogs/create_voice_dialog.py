@@ -1965,6 +1965,14 @@ class CreateVoiceDialog(QDialog):
         self.chk_normalize_rms.setMinimumHeight(24)
         grid_opts.addWidget(self.chk_normalize_rms, 1, 1)
 
+        self.chk_separate_vocals = QCheckBox("🎵 Tách nhạc nền (AI Demucs)")
+        self.chk_separate_vocals.setChecked(True)
+        self.chk_separate_vocals.setMinimumHeight(24)
+        self.chk_separate_vocals.setToolTip(
+            "Tự động tách nhạc nền & tạp âm khỏi giọng nói gốc bằng AI Demucs (htdemucs) trước khi trích xuất đặc trưng giọng."
+        )
+        grid_opts.addWidget(self.chk_separate_vocals, 2, 0, 1, 2)
+
         smart_box_layout.addLayout(grid_opts)
         smart_box_layout.addSpacing(4)
 
@@ -2222,6 +2230,7 @@ class CreateVoiceDialog(QDialog):
             smart_trim_tail=self.chk_auto_trim_tail.isChecked(),
             normalize_rms=self.chk_normalize_rms.isChecked(),
             studio_mastering=self.chk_studio_mastering.isChecked(),
+            separate_vocals=self.chk_separate_vocals.isChecked(),
             colab_client=self.colab_client
         )
         self.prepare_worker.progress.connect(self.on_worker_progress)
@@ -2263,6 +2272,7 @@ class CreateVoiceDialog(QDialog):
         cutoff_tail = res.get("cutoff_tail_sec", 0.0)
         words = res.get("word_count", 0)
         master_applied = res.get("studio_mastering_applied", False)
+        vocals_sep = res.get("vocals_separated", False)
 
         parts = []
         if cutoff_head > 0:
@@ -2276,11 +2286,16 @@ class CreateVoiceDialog(QDialog):
         else:
             cut_msg = " · Không có âm cụt dư thừa"
 
+        sep_msg = " · 🎵 Đã tách nhạc nền AI" if vocals_sep else ""
         master_msg = " · 🌟 Studio Mastering phòng thu" if master_applied else ""
-        success_msg = f"✨ Đã đồng bộ 100%! Nhận diện {words} từ{cut_msg}{master_msg} (Thời lượng: {trim_dur:.2f}s / Gốc: {orig_dur:.2f}s)"
+        short_hint = ""
+        if 0.0 < trim_dur < 5.0:
+            short_hint = f" · ⚠️ Mẫu hơi ngắn ({trim_dur:.2f}s < 5s), khuyên dùng 6–12s để giữ nguyên câu chữ tốt hơn"
+        success_msg = f"✨ Đã đồng bộ 100%! Nhận diện {words} từ{cut_msg}{sep_msg}{master_msg} (Thời lượng: {trim_dur:.2f}s / Gốc: {orig_dur:.2f}s){short_hint}"
         self.lbl_smart_status.setText(success_msg)
-        self.lbl_smart_status.setStyleSheet(f"color: {get_theme_tokens()['success_text']}; font-weight: bold; font-size: 11px;")
-        self.log(f"Chuẩn hóa thành công: {words} từ nhận diện, gọt bỏ {cutoff:.2f}s âm thừa{master_msg}. File mẫu đã sẵn sàng!")
+        status_color = "#f59e0b" if (0.0 < trim_dur < 5.0) else get_theme_tokens()['success_text']
+        self.lbl_smart_status.setStyleSheet(f"color: {status_color}; font-weight: bold; font-size: 11px;")
+        self.log(f"Chuẩn hóa thành công: {words} từ nhận diện, gọt bỏ {cutoff:.2f}s âm thừa{sep_msg}{master_msg}. File mẫu đã sẵn sàng!")
 
     def toggle_play_clean(self):
         if not self.prepared_audio_path or not os.path.exists(self.prepared_audio_path):
@@ -2351,6 +2366,7 @@ class CreateVoiceDialog(QDialog):
             smart_trim_tail=self.chk_auto_trim_tail.isChecked(),
             normalize_rms=(not self.prepared_audio_path and self.chk_normalize_rms.isChecked()),
             studio_mastering=(not self.prepared_audio_path and self.chk_studio_mastering.isChecked()),
+            separate_vocals=(not self.prepared_audio_path and self.chk_separate_vocals.isChecked()),
             emotion_meta=emo_meta
         )
         self.voice_worker.progress.connect(self.on_worker_progress)

@@ -3,7 +3,7 @@
 # ==============================================================================
 # BƯỚC 1: Cài đặt thư viện AI, FastAPI & Cloudflared (Tối ưu cho Kaggle T4 x2)
 # ==============================================================================
-!pip install -q -U fastapi uvicorn pydantic nest-asyncio soundfile accelerate "transformers>=5.3.0" scipy huggingface_hub
+!pip install -q -U fastapi uvicorn pydantic nest-asyncio soundfile accelerate "transformers>=5.3.0" scipy huggingface_hub demucs
 !pip install -q git+https://github.com/k2-fsa/OmniVoice.git
 !wget -q -nc https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
 !dpkg -i cloudflared-linux-amd64.deb > /dev/null 2>&1 || (wget -q -nc -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared)
@@ -645,7 +645,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.08-gomnivoice-vn-en-v6"
+SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v7"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -679,6 +679,7 @@ class SmartPrepareVoiceRequest(BaseModel):
     smart_trim_tail: Optional[bool] = True
     normalize_rms: Optional[bool] = True
     studio_mastering: Optional[bool] = True
+    separate_vocals: Optional[bool] = True
 
 class CreateVoiceRequest(BaseModel):
     ref_audio_base64: str
@@ -690,6 +691,7 @@ class CreateVoiceRequest(BaseModel):
     smart_trim_tail: Optional[bool] = True
     normalize_rms: Optional[bool] = True
     studio_mastering: Optional[bool] = True
+    separate_vocals: Optional[bool] = True
 
 class SrtBlock(BaseModel):
     text: str
@@ -1615,7 +1617,7 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                 if raw_audio.ndim == 1:
                     raw_audio = raw_audio[np.newaxis, :]
                 raw_audio = _smooth_mid_phrase_glitches(raw_audio, model.sampling_rate, block_text)
-                cleaned_audio = _clean_lead_in_audio(raw_audio, model.sampling_rate, pre_buffer_s=0.060, fade_in_s=0.006)
+                cleaned_audio = _clean_lead_in_audio(raw_audio, model.sampling_rate, pre_buffer_s=0.075, fade_in_s=0.008)
                 cleaned_audio = _clean_trailing_audio(cleaned_audio, model.sampling_rate, post_buffer_s=0.220, fade_out_s=0.025)
                 return cleaned_audio
             else:
@@ -1655,7 +1657,7 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                                 if a.ndim == 1:
                                     a = a[np.newaxis, :]
                                 a = _smooth_mid_phrase_glitches(a, m_worker.sampling_rate, c_t)
-                                a = _clean_lead_in_audio(a, m_worker.sampling_rate, pre_buffer_s=0.050, fade_in_s=0.008)
+                                a = _clean_lead_in_audio(a, m_worker.sampling_rate, pre_buffer_s=0.070, fade_in_s=0.008)
                                 a = _clean_trailing_audio(a, m_worker.sampling_rate, post_buffer_s=0.115, fade_out_s=0.015)
                                 cleaned_list.append(a)
                             return cleaned_list
@@ -1673,7 +1675,7 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                             if a.ndim == 1:
                                 a = a[np.newaxis, :]
                             a = _smooth_mid_phrase_glitches(a, model.sampling_rate, c_t)
-                            a = _clean_lead_in_audio(a, model.sampling_rate, pre_buffer_s=0.050, fade_in_s=0.008)
+                            a = _clean_lead_in_audio(a, model.sampling_rate, pre_buffer_s=0.070, fade_in_s=0.008)
                             a = _clean_trailing_audio(a, model.sampling_rate, post_buffer_s=0.115, fade_out_s=0.015)
                             audio_chunks.append(a)
                         if (b_idx + 1) % 4 == 0:
@@ -1977,7 +1979,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
     def _encode_cleaned_audio(raw_audio: np.ndarray) -> str:
         if raw_audio.ndim == 1:
             raw_audio = raw_audio[np.newaxis, :]
-        cleaned = _clean_lead_in_audio(raw_audio, model.sampling_rate, pre_buffer_s=0.040, fade_in_s=0.015)
+        cleaned = _clean_lead_in_audio(raw_audio, model.sampling_rate, pre_buffer_s=0.075, fade_in_s=0.008)
         cleaned = _clean_trailing_audio(cleaned, model.sampling_rate, post_buffer_s=0.220, fade_out_s=0.025)
         waveform = (cleaned.squeeze() * 32767).astype(np.int16)
         out_buf = io.BytesIO()
@@ -1999,7 +2001,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
             a = raw_a[np.newaxis, :] if raw_a.ndim == 1 else raw_a.copy()
             cur_t = sub_texts[sub_i].rstrip() if sub_i < len(sub_texts) else ""
             a = _smooth_mid_phrase_glitches(a, sr, cur_t)
-            a = _clean_lead_in_audio(a, sr, pre_buffer_s=(0.030 if sub_i > 0 else 0.045), fade_in_s=0.006)
+            a = _clean_lead_in_audio(a, sr, pre_buffer_s=(0.045 if sub_i > 0 else 0.075), fade_in_s=0.008)
             last_c = cur_t[-1] if cur_t else ""
             if sub_i == num_sub - 1:
                 p_buf, f_out = 0.140, 0.018
@@ -2518,9 +2520,93 @@ def apply_studio_vocal_mastering(data: np.ndarray, sr: int) -> np.ndarray:
 
     return y.astype(np.float32)
 
-def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text: str = "", smart_trim: bool = True, smart_trim_head: bool = True, smart_trim_tail: bool = True, auto_transcribe: bool = True, normalize_rms: bool = True, studio_mastering: bool = True):
+def _separate_vocals_from_music(data: np.ndarray, sr: int):
+    """
+    Tách giọng nói sạch (Vocal Stem) khỏi nhạc nền / tạp âm trước khi Whisper ASR & Clone Voice.
+    - Ưu tiên AI Demucs (htdemucs two-stems) trên GPU Colab/Kaggle.
+    - Dự phòng DSP Spectral Gate nếu Demucs chưa sẵn sàng trong runtime.
+    """
+    y = np.asarray(data, dtype=np.float32)
+    if y.ndim > 1:
+        y = np.mean(y, axis=1).astype(np.float32)
+    orig_len = len(y)
+    if sr <= 0 or orig_len < int(0.4 * max(1, sr)):
+        return y, False
+
+    sep_model = None
+    try:
+        import math
+        from demucs.pretrained import get_model
+        from demucs.apply import apply_model
+
+        sep_model = get_model("htdemucs")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        sep_model.to(device).eval()
+        sep_sr = int(getattr(sep_model, "samplerate", 44100))
+        num_ch = int(getattr(sep_model, "audio_channels", 2))
+
+        y_work = y
+        if sr != sep_sr:
+            g = math.gcd(int(sr), sep_sr)
+            y_work = signal.resample_poly(y, sep_sr // g, int(sr) // g).astype(np.float32)
+
+        wav_t = torch.from_numpy(y_work).to(device=device, dtype=torch.float32)
+        wav_t = wav_t.unsqueeze(0).unsqueeze(0).repeat(1, num_ch, 1)
+        with torch.no_grad():
+            sources = apply_model(sep_model, wav_t, shifts=1, split=True, overlap=0.25, progress=False)
+        vocal_idx = sep_model.sources.index("vocals") if "vocals" in getattr(sep_model, "sources", []) else -1
+        vocals_np = sources[0, vocal_idx].mean(dim=0).detach().cpu().numpy().astype(np.float32)
+
+        if sep_sr != sr:
+            g = math.gcd(int(sr), sep_sr)
+            vocals_np = signal.resample_poly(vocals_np, int(sr) // g, sep_sr // g).astype(np.float32)
+
+        if len(vocals_np) > orig_len:
+            vocals_np = vocals_np[:orig_len]
+        elif len(vocals_np) < orig_len:
+            vocals_np = np.pad(vocals_np, (0, orig_len - len(vocals_np)))
+
+        if float(np.sqrt(np.mean(vocals_np ** 2))) > 1e-4:
+            print(f"🎵 [AI Demucs] Đã tách sạch giọng nói khỏi nhạc nền ({orig_len / sr:.2f}s).")
+            return vocals_np, True
+    except Exception as demucs_err:
+        print(f"⚠️ [Demucs Notice] Chuyển sang bộ lọc DSP giảm nhạc nền ({demucs_err}).")
+    finally:
+        if sep_model is not None:
+            del sep_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    try:
+        nyq = sr * 0.5
+        if nyq > 120:
+            sos = signal.butter(4, 90.0 / nyq, btype="highpass", output="sos")
+            y_hp = signal.sosfiltfilt(sos, y).astype(np.float32)
+        else:
+            y_hp = y
+        nperseg = min(1024, max(256, len(y_hp) // 4))
+        _, _, Zxx = signal.stft(y_hp, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+        mag = np.abs(Zxx)
+        if mag.shape[1] >= 4:
+            noise_floor = np.percentile(mag, 18, axis=1, keepdims=True)
+            gain = np.clip((mag - 1.35 * noise_floor) / (mag + 1e-8), 0.15, 1.0)
+            _, y_clean = signal.istft(Zxx * gain, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+            y_clean = y_clean.astype(np.float32)
+            if len(y_clean) > orig_len:
+                y_clean = y_clean[:orig_len]
+            elif len(y_clean) < orig_len:
+                y_clean = np.pad(y_clean, (0, orig_len - len(y_clean)))
+            if float(np.sqrt(np.mean(y_clean ** 2))) > 1e-4:
+                return y_clean, True
+    except Exception:
+        pass
+    return y, False
+
+
+def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text: str = "", smart_trim: bool = True, smart_trim_head: bool = True, smart_trim_tail: bool = True, auto_transcribe: bool = True, normalize_rms: bool = True, studio_mastering: bool = True, separate_vocals: bool = True):
     import tempfile
     tmp_path = None
+    asr_tmp_path = None
     try:
         ext = ext or "wav"
         with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as f:
@@ -2531,6 +2617,16 @@ def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text
         if data.ndim > 1:
             data = np.mean(data, axis=1)  # Mono
         orig_duration = float(len(data) / sr)
+
+        vocals_separated = False
+        asr_input_path = tmp_path
+        if separate_vocals:
+            data, vocals_separated = _separate_vocals_from_music(data, sr)
+            if vocals_separated:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as vf:
+                    asr_tmp_path = vf.name
+                sf.write(asr_tmp_path, data.astype(np.float32), sr, format="WAV")
+                asr_input_path = asr_tmp_path
 
         transcribed_text = user_text.strip() if user_text else ""
         cutoff_head_sec = 0.0
@@ -2543,9 +2639,9 @@ def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text
             if hasattr(model, '_asr_pipe') and model._asr_pipe is not None:
                 try:
                     try:
-                        asr_res = model._asr_pipe(tmp_path, return_timestamps="word", generate_kwargs={"language": "vietnamese"})
+                        asr_res = model._asr_pipe(asr_input_path, return_timestamps="word", generate_kwargs={"language": "vietnamese"})
                     except TypeError:
-                        asr_res = model._asr_pipe(tmp_path, return_timestamps="word")
+                        asr_res = model._asr_pipe(asr_input_path, return_timestamps="word")
                     if isinstance(asr_res, dict):
                         transcribed_text = asr_res.get("text", "").strip()
                         chunks = asr_res.get("chunks", [])
@@ -2575,7 +2671,7 @@ def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text
                 except Exception as asr_e:
                     print(f"ASR word timestamps notice: {asr_e}")
                     try:
-                        transcribed_text = model.transcribe(tmp_path)
+                        transcribed_text = model.transcribe(asr_input_path)
                     except Exception as asr_e2:
                         print(f"ASR fallback notice: {asr_e2}")
 
@@ -2642,14 +2738,16 @@ def _smart_process_audio_and_align(raw_bytes: bytes, ext: str = "wav", user_text
             "cutoff_head_sec": round(cutoff_head_sec, 2),
             "cutoff_tail_sec": round(cutoff_tail_sec, 2),
             "word_count": len(transcribed_text.split()) if transcribed_text else 0,
-            "studio_mastering_applied": bool(studio_mastering)
+            "studio_mastering_applied": bool(studio_mastering),
+            "vocals_separated": bool(vocals_separated)
         }
     finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except:
-                pass
+        for _p in (tmp_path, asr_tmp_path):
+            if _p and os.path.exists(_p):
+                try:
+                    os.remove(_p)
+                except Exception:
+                    pass
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -2667,7 +2765,8 @@ def smart_prepare_voice(req: SmartPrepareVoiceRequest):
             smart_trim_tail=req.smart_trim_tail if hasattr(req, 'smart_trim_tail') and req.smart_trim_tail is not None else True,
             auto_transcribe=req.auto_transcribe if req.auto_transcribe is not None else True,
             normalize_rms=req.normalize_rms if req.normalize_rms is not None else True,
-            studio_mastering=req.studio_mastering if req.studio_mastering is not None else True
+            studio_mastering=req.studio_mastering if req.studio_mastering is not None else True,
+            separate_vocals=req.separate_vocals if hasattr(req, 'separate_vocals') and req.separate_vocals is not None else True
         )
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -2681,17 +2780,19 @@ def create_voice(req: CreateVoiceRequest):
         ext = req.ref_audio_ext or "wav"
 
         final_text = req.ref_text.strip() if req.ref_text and req.ref_text.strip() else None
-        if req.smart_trim:
+        do_sep = req.separate_vocals if hasattr(req, 'separate_vocals') and req.separate_vocals is not None else True
+        if req.smart_trim or do_sep:
             prep_res = _smart_process_audio_and_align(
                 raw_bytes=raw_bytes,
                 ext=ext,
                 user_text=final_text or "",
-                smart_trim=True,
+                smart_trim=bool(req.smart_trim),
                 smart_trim_head=req.smart_trim_head if hasattr(req, 'smart_trim_head') and req.smart_trim_head is not None else True,
                 smart_trim_tail=req.smart_trim_tail if hasattr(req, 'smart_trim_tail') and req.smart_trim_tail is not None else True,
                 auto_transcribe=(not final_text),
                 normalize_rms=req.normalize_rms if req.normalize_rms is not None else True,
-                studio_mastering=req.studio_mastering if req.studio_mastering is not None else True
+                studio_mastering=req.studio_mastering if req.studio_mastering is not None else True,
+                separate_vocals=do_sep
             )
             if prep_res.get("success"):
                 raw_bytes = base64.b64decode(prep_res["clean_audio_base64"])

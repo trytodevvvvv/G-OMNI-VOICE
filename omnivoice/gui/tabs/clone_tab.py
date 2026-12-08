@@ -1066,26 +1066,30 @@ class VoiceCloneTabMixin:
             base_name = os.path.splitext(item["filename"])[0]
             out_file = os.path.join(out_folder, f"{base_name}.wav")
             gen_files = getattr(self.queue_worker, "generated_files", []) if hasattr(self, "queue_worker") else []
+            gen_records = getattr(self.queue_worker, "generated_records", []) if hasattr(self, "queue_worker") else []
             qa_warnings = getattr(self.queue_worker, "qa_warnings", []) if hasattr(self, "queue_worker") else []
-            if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
-                self._update_qa_review_from_worker(self.queue_worker)
+            total_qa_c = len(gen_files) if gen_files else len(gen_records)
             if qa_warnings:
                 warn_items_str = ", ".join(
                     f"#{w['seq']} ({','.join(w.get('reasons', [])[:2])})"
                     for w in qa_warnings[:10]
                 )
                 self.log(f"⚠️ [Auto-QA · {item['filename']}] Còn {len(qa_warnings)} câu nên nghe lại: {warn_items_str}")
-            elif gen_files and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
-                self.log(f"🛡️ [Auto-QA · {item['filename']}] 100% ({len(gen_files)}/{len(gen_files)}) câu đã đạt kiểm duyệt sạch!")
+            elif total_qa_c and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
+                self.log(f"🛡️ [Auto-QA · {item['filename']}] 100% ({total_qa_c}/{total_qa_c}) câu đã đạt kiểm duyệt sạch!")
             try:
                 os.makedirs(out_folder, exist_ok=True)
+                master_saved = ""
                 if len(waveform) > 0:
                     sf.write(out_file, waveform, sr)
                     item["out_file"] = out_file
                     self.last_output_path = out_file
+                    master_saved = out_file
                 elif gen_files:
                     item["out_file"] = gen_files[0]
                     self.last_output_path = gen_files[0]
+                if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
+                    self._update_qa_review_from_worker(self.queue_worker, master_wav_path=master_saved)
                 item["status"] = "done"
                 if gen_files and len(waveform) > 0:
                     self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ + '{os.path.basename(out_file)}'")

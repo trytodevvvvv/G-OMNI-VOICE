@@ -143,13 +143,15 @@ def write_synchronized_srt(
 ) -> str:
     """
     Xuất file phụ đề .srt khớp chính xác từng mili-giây theo thời lượng thật của từng file .wav.
-    Mỗi phần tử trong records cần có: {'seq': int, 'text': str, 'duration': float}.
+    Mỗi phần tử trong records cần có: {'seq': int, 'text': str, 'duration': float}
+    và có thể kèm 'pause_after': float (khoảng nghỉ riêng sau câu đó).
     """
     if not records or not srt_path:
         return ""
     os.makedirs(os.path.dirname(os.path.abspath(srt_path)), exist_ok=True)
     lines: List[str] = []
     cursor = 0.0
+    total_recs = len(records)
     for idx, rec in enumerate(records, start=1):
         txt = str(rec.get("text", "") or "").strip()
         dur = max(0.05, float(rec.get("duration", 0.0) or 0.0))
@@ -159,7 +161,55 @@ def write_synchronized_srt(
         lines.append(f"{format_srt_timestamp(start_s)} --> {format_srt_timestamp(end_s)}")
         lines.append(txt)
         lines.append("")
-        cursor = end_s + max(0.0, float(pause_sec or 0.0))
+        if idx < total_recs:
+            raw_p = rec.get("pause_after", None)
+            gap = max(0.0, float(pause_sec or 0.0)) if raw_p is None else max(0.0, float(raw_p))
+            cursor = end_s + gap
+        else:
+            cursor = end_s
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return os.path.abspath(srt_path)
+
+
+def stitch_master_from_records(
+    records: List[Dict[str, Any]],
+    master_path: str,
+    default_pause_sec: float = 0.35,
+) -> str:
+    """
+    Ghép nối lại file tổng Master (.wav) từ danh sách các file câu đơn đã chuẩn hóa -14 LUFS.
+    Dùng khi người dùng vừa tạo xong Master hoặc vừa sửa/tạo lại riêng 1 câu trong QAReviewDialog.
+    """
+    if not records or not master_path:
+        return ""
+    import soundfile as sf
+
+    pieces: List[np.ndarray] = []
+    target_sr = 24000
+    total_recs = len(records)
+    for idx, rec in enumerate(records):
+        wav_path = str(rec.get("path", "") or "").strip()
+        if not wav_path or not os.path.exists(wav_path):
+            continue
+        arr, sr = sf.read(wav_path, dtype="float32")
+        if arr.ndim > 1:
+            arr = np.mean(arr, axis=1)
+        if sr and sr > 0:
+            target_sr = int(sr)
+        if arr.size > 0:
+            pieces.append(arr.astype(np.float32))
+        if idx < total_recs - 1:
+            raw_p = rec.get("pause_after", None)
+            gap = max(0.0, float(default_pause_sec or 0.0)) if raw_p is None else max(0.0, float(raw_p))
+            sil_n = int(gap * target_sr)
+            if sil_n > 0:
+                pieces.append(np.zeros(sil_n, dtype=np.float32))
+
+    if not pieces:
+        return ""
+    merged = np.concatenate(pieces)
+    arr_i16 = np.clip(merged * 32767.0, -32768, 32767).astype(np.int16)
+    os.makedirs(os.path.dirname(os.path.abspath(master_path)), exist_ok=True)
+    sf.write(master_path, arr_i16, target_sr)
+    return os.path.abspath(master_path)

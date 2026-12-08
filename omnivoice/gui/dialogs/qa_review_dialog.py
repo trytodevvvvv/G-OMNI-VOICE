@@ -22,7 +22,11 @@ from PySide6.QtWidgets import (
 )
 
 from omnivoice.gui.styles import get_theme_tokens
-from omnivoice.utils.audio_mastering import apply_youtube_broadcast_mastering, write_synchronized_srt
+from omnivoice.utils.audio_mastering import (
+    apply_youtube_broadcast_mastering,
+    write_synchronized_srt,
+    stitch_master_from_records,
+)
 
 
 def _synth_and_save_single(text: str, out_path: str, colab_client, synth_kwargs: dict) -> float:
@@ -106,6 +110,7 @@ class QAReviewDialog(QDialog):
         synth_kwargs: dict,
         synced_srt_path: str = "",
         pause_sec: float = 0.0,
+        master_wav_path: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -116,6 +121,7 @@ class QAReviewDialog(QDialog):
         self.synth_kwargs = dict(synth_kwargs or {})
         self.synced_srt_path = synced_srt_path or ""
         self.pause_sec = float(pause_sec or 0.0)
+        self.master_wav_path = master_wav_path or ""
         self._active_workers = {}
         self._batch_worker = None
         self._row_widgets = {}  # seq -> dict of widgets
@@ -475,6 +481,11 @@ class QAReviewDialog(QDialog):
                 write_synchronized_srt(self.records, self.synced_srt_path, pause_sec=self.pause_sec)
             except Exception:
                 pass
+        if self.master_wav_path and succeeded > 0:
+            try:
+                stitch_master_from_records(self.records, self.master_wav_path, default_pause_sec=self.pause_sec)
+            except Exception:
+                pass
         if cancelled:
             self.lbl_status.setText(
                 f"⏹ Đã dừng tạo hàng loạt · Thành công {succeeded} câu"
@@ -483,7 +494,8 @@ class QAReviewDialog(QDialog):
         elif failed > 0:
             self.lbl_status.setText(f"⚠️ Hoàn tất tạo lại hàng loạt: {succeeded} câu thành công, {failed} câu lỗi (di chuột vào nhãn đỏ để xem lỗi).")
         else:
-            self.lbl_status.setText(f"✅ Đã tạo lại sạch toàn bộ {succeeded} câu (-14 LUFS) và cập nhật phụ đề .srt!")
+            extra = " + file Master" if self.master_wav_path else ""
+            self.lbl_status.setText(f"✅ Đã tạo lại sạch toàn bộ {succeeded} câu (-14 LUFS) và cập nhật phụ đề .srt{extra}!")
 
     def _on_regen_finished(self, seq: int, out_path: str, new_dur: float, error: str):
         w = self._row_widgets.get(seq)
@@ -509,7 +521,13 @@ class QAReviewDialog(QDialog):
                 write_synchronized_srt(self.records, self.synced_srt_path, pause_sec=self.pause_sec)
             except Exception:
                 pass
-        self.lbl_status.setText(f"✅ Đã ghi đè câu #{seq:02d} ({new_dur:.2f}s · -14 LUFS) và cập nhật phụ đề .srt!")
+        if self.master_wav_path:
+            try:
+                stitch_master_from_records(self.records, self.master_wav_path, default_pause_sec=self.pause_sec)
+            except Exception:
+                pass
+        extra = " + file Master" if self.master_wav_path else ""
+        self.lbl_status.setText(f"✅ Đã ghi đè câu #{seq:02d} ({new_dur:.2f}s · -14 LUFS) và cập nhật phụ đề .srt{extra}!")
 
     def closeEvent(self, event):
         self._stop_playback()
