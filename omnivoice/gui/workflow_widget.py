@@ -292,12 +292,12 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         main_layout.setContentsMargins(4, 2, 4, 4)
         main_layout.setSpacing(6)
 
-        # Unified Aurora Segmented Tab Navigation Dock
+        # Unified Aurora Segmented Tab Navigation Dock + GPU Status Pill
         nav_dock = QFrame()
         nav_dock.setObjectName("tabNavDock")
         tab_buttons_layout = QHBoxLayout(nav_dock)
-        tab_buttons_layout.setContentsMargins(8, 6, 10, 6)
-        tab_buttons_layout.setSpacing(8)
+        tab_buttons_layout.setContentsMargins(8, 5, 10, 5)
+        tab_buttons_layout.setSpacing(6)
 
         self.btn_tab_clone = QPushButton("🎙️ Voice Clone")
         self.btn_tab_clone.setProperty("class", "tabNavBtn")
@@ -325,6 +325,10 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         tab_buttons_layout.addWidget(self.btn_tab_studio)
         tab_buttons_layout.addStretch()
 
+        self.lbl_colab_badge = QLabel("● Chưa kết nối Colab")
+        self.set_colab_badge_status("disconnected")
+        tab_buttons_layout.addWidget(self.lbl_colab_badge)
+
         # Workflow Name Studio Badge
         self.lbl_wf_tag = QLabel(f"<b>SESSION:</b> {self.workflow_name}")
         self._apply_wf_tag_style()
@@ -333,17 +337,18 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         main_layout.addWidget(nav_dock)
         apply_elevated_shadow(nav_dock, blur_radius=28, offset_y=5, alpha=160)
 
-        # Google Colab GPU Connection Box
-        mode_box = QGroupBox(f"☁️ Kết Nối Google Colab / Kaggle GPU Cloud ({self.workflow_name})")
+        # Compact Cloud GPU Connection Strip (saves vertical space for Script & Queue)
+        mode_box = QFrame()
+        mode_box.setObjectName("editorCard")
         apply_elevated_shadow(mode_box, blur_radius=30, offset_y=6, alpha=170)
         self.grp_colab_box = mode_box
         mode_box_layout = QVBoxLayout(mode_box)
-        mode_box_layout.setContentsMargins(10, 8, 10, 8)
-        mode_box_layout.setSpacing(6)
+        mode_box_layout.setContentsMargins(10, 6, 10, 6)
+        mode_box_layout.setSpacing(4)
 
         colab_row = QHBoxLayout()
-        colab_row.setSpacing(8)
-        lbl_url = QLabel("🌐 Cloud URL:")
+        colab_row.setSpacing(6)
+        lbl_url = QLabel("☁️ Cloud URL:")
         lbl_url.setStyleSheet("font-weight: 700; font-size: 12px;")
         colab_row.addWidget(lbl_url)
 
@@ -358,24 +363,21 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.btn_colab_connect.clicked.connect(self.connect_colab)
         colab_row.addWidget(self.btn_colab_connect)
 
-        self.lbl_colab_badge = QLabel("● Chưa kết nối Colab")
-        self.set_colab_badge_status("disconnected")
-        colab_row.addWidget(self.lbl_colab_badge)
-
-        self.btn_colab_copy_top = QPushButton("📋 Copy Colab")
+        self.btn_colab_copy_top = QPushButton("📋 Colab")
         self.btn_colab_copy_top.setProperty("class", "btnSecondary")
-        self.btn_colab_copy_top.setToolTip(f"Sao chép nhanh toàn bộ mã nguồn Google Colab (Batch {get_colab_batch_size()}) vào bộ nhớ tạm")
+        self.btn_colab_copy_top.setToolTip(f"Sao chép toàn bộ mã nguồn Google Colab (Batch {get_colab_batch_size()}) vào clipboard")
         self.btn_colab_copy_top.clicked.connect(self.quick_copy_colab_code)
         colab_row.addWidget(self.btn_colab_copy_top)
 
-        self.btn_kaggle_copy_top = QPushButton("📋 Copy Kaggle")
+        self.btn_kaggle_copy_top = QPushButton("📋 Kaggle")
         self.btn_kaggle_copy_top.setProperty("class", "btnSecondary")
-        self.btn_kaggle_copy_top.setToolTip(f"Sao chép nhanh toàn bộ mã nguồn Kaggle Dual-GPU (T4 x2 · 2x GPU Song Song · Batch {get_colab_batch_size()}) vào bộ nhớ tạm")
+        self.btn_kaggle_copy_top.setToolTip(f"Sao chép toàn bộ mã nguồn Kaggle Dual-GPU (T4 x2 · Batch {get_colab_batch_size()}) vào clipboard")
         self.btn_kaggle_copy_top.clicked.connect(self.quick_copy_kaggle_code)
         colab_row.addWidget(self.btn_kaggle_copy_top)
 
         self.btn_open_web_top = QPushButton("⚡ Mở Colab")
         self.btn_open_web_top.setProperty("class", "btnSecondary")
+        self.btn_open_web_top.setToolTip("Mở Google Colab trong trình duyệt")
         self.btn_open_web_top.clicked.connect(self.open_colab_web)
         colab_row.addWidget(self.btn_open_web_top)
 
@@ -398,31 +400,42 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.tabs.addTab(QWidget(), "Multi-speaker-Studio")
         self.refresh_created_voices(use_cached=True)
 
-        # Status/Progress Telemetry Footer (Bottom)
-        status_box = QGroupBox("📡 Status && Telemetry Logs")
+        # Compact Collapsible Status/Progress Telemetry Footer (Bottom)
+        status_box = QFrame()
+        status_box.setObjectName("editorCard")
         apply_elevated_shadow(status_box, blur_radius=30, offset_y=6, alpha=175)
         status_layout = QVBoxLayout(status_box)
-        status_layout.setContentsMargins(10, 8, 10, 8)
+        status_layout.setContentsMargins(10, 6, 10, 6)
         status_layout.setSpacing(6)
-        
+
         self.log_console = QPlainTextEdit()
         self.log_console.setObjectName("telemetryConsole")
         self.log_console.setReadOnly(True)
-        self.log_console.setMinimumHeight(54)
-        self.log_console.setMaximumHeight(82)
+        self.log_console.setMinimumHeight(68)
+        self.log_console.setMaximumHeight(96)
+        self.log_console.setVisible(False)
+        self._log_count = 0
         status_layout.addWidget(self.log_console)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
+        grid.setHorizontalSpacing(8)
         self.lbl_overall = QLabel("Overall: Idle")
-        self.lbl_overall.setStyleSheet("font-weight: 600; font-size: 11.5px;")
+        self.lbl_overall.setStyleSheet("font-weight: 600; font-size: 12px;")
         self.progress_overall = QProgressBar()
         self.progress_overall.setTextVisible(False)
+        self.progress_overall.setMaximumHeight(10)
         self.lbl_overall_val = QLabel("0%")
         self.lbl_overall_val.setProperty("pill", "true")
         
         self.lbl_elapsed = QLabel("Elapsed: 00:00")
         self.lbl_elapsed.setProperty("pill", "true")
+
+        self.btn_toggle_logs = QPushButton("📡 Log (0) ▸")
+        self.btn_toggle_logs.setProperty("class", "btnSecondary")
+        self.btn_toggle_logs.setCheckable(True)
+        self.btn_toggle_logs.setChecked(False)
+        self.btn_toggle_logs.setToolTip("Mở / Thu gọn bảng Telemetry Logs chi tiết")
+        self.btn_toggle_logs.clicked.connect(self._toggle_log_console)
 
         self.btn_qa_review = QPushButton("🛡️ Duyệt Câu Lỗi (QA)")
         self.btn_qa_review.setProperty("class", "btnSecondary")
@@ -439,16 +452,26 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         grid.addWidget(self.progress_overall, 0, 1)
         grid.addWidget(self.lbl_overall_val, 0, 2)
         grid.addWidget(self.lbl_elapsed, 0, 3)
-        grid.addWidget(self.btn_qa_review, 0, 4)
+        grid.addWidget(self.btn_toggle_logs, 0, 4)
+        grid.addWidget(self.btn_qa_review, 0, 5)
         grid.setColumnStretch(1, 1)
         
         status_layout.addLayout(grid)
         main_layout.addWidget(status_box)
 
+    def _toggle_log_console(self, checked: bool = False):
+        vis = bool(checked)
+        if hasattr(self, "log_console"):
+            self.log_console.setVisible(vis)
+        if hasattr(self, "btn_toggle_logs"):
+            cnt = getattr(self, "_log_count", 0)
+            self.btn_toggle_logs.setText(f"📡 Log ({cnt}) {'▾' if vis else '▸'}")
+
     def set_workflow_name(self, name: str):
         self.workflow_name = name
         self.lbl_wf_tag.setText(f"<b>SESSION:</b> {name}")
-        self.grp_colab_box.setTitle(f"☁️ Kết Nối Google Colab / Kaggle GPU Cloud ({name})")
+        if hasattr(self.grp_colab_box, "setTitle"):
+            self.grp_colab_box.setTitle(f"☁️ Kết Nối Google Colab / Kaggle GPU Cloud ({name})")
 
     def _ensure_hf_token_before_copy(self, platform_name: str):
         """
@@ -542,6 +565,10 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.log_console.appendPlainText(f"{timestamp} {msg.strip()}")
         scrollbar = self.log_console.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
+        self._log_count = getattr(self, "_log_count", 0) + 1
+        if hasattr(self, "btn_toggle_logs"):
+            vis = self.log_console.isVisible()
+            self.btn_toggle_logs.setText(f"📡 Log ({self._log_count}) {'▾' if vis else '▸'}")
 
     def _apply_wf_tag_style(self):
         t = get_theme_tokens()

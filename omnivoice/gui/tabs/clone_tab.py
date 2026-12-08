@@ -161,55 +161,52 @@ class VoiceCloneTabMixin:
         clone_opt_layout.addWidget(lbl_opt_hdr)
 
         clone_chk_row = QHBoxLayout()
-        clone_chk_row.setSpacing(12)
+        clone_chk_row.setSpacing(14)
         self.chk_clone_merge = QCheckBox("Ghép 1 file tổng (Master)")
-        self.chk_clone_merge.setMinimumHeight(26)
+        self.chk_clone_merge.setMinimumHeight(24)
         self.chk_clone_merge.setChecked(True)
         self.chk_clone_split = QCheckBox("Tách lẻ từng câu")
-        self.chk_clone_split.setMinimumHeight(26)
+        self.chk_clone_split.setMinimumHeight(24)
         self.chk_clone_split.setChecked(False)
         self.chk_clone_merge.toggled.connect(self._on_clone_merge_toggled)
         self.chk_clone_split.toggled.connect(self._on_clone_split_toggled)
         clone_chk_row.addWidget(self.chk_clone_merge)
         clone_chk_row.addWidget(self.chk_clone_split)
-
-        self.clone_chk_spacer = QWidget()
-        self.clone_chk_spacer.setFixedHeight(26)
-        clone_chk_row.addWidget(self.clone_chk_spacer, stretch=1)
+        clone_chk_row.addStretch()
+        clone_opt_layout.addLayout(clone_chk_row)
 
         self.clone_naming_row_widget = QWidget()
-        self.clone_naming_row_widget.setFixedHeight(26)
         clone_naming_row = QHBoxLayout(self.clone_naming_row_widget)
-        clone_naming_row.setContentsMargins(0, 0, 0, 0)
-        clone_naming_row.setSpacing(6)
+        clone_naming_row.setContentsMargins(0, 2, 0, 2)
+        clone_naming_row.setSpacing(8)
         self.cb_clone_split_mode = QComboBox()
-        self.cb_clone_split_mode.setFixedHeight(26)
-        self.cb_clone_split_mode.setStyleSheet("QComboBox { min-height: 18px; padding: 1px 22px 1px 8px; font-size: 11.5px; }")
+        self.cb_clone_split_mode.setFixedHeight(28)
+        self.cb_clone_split_mode.setStyleSheet("QComboBox { min-height: 20px; padding: 2px 24px 2px 10px; font-size: 12px; }")
         self.cb_clone_split_mode.addItem("Từng câu đơn (Khuyến nghị)", "sentence")
         self.cb_clone_split_mode.addItem("Từng dòng / đoạn", "line")
         self.cb_clone_split_mode.setToolTip(
-            "• Từng câu đơn (Khuyến nghị): Tách từng câu hoàn chỉnh giống Multi-speaker-Studio (mỗi câu 1 file, đọc mượt sạch lỗi nhất).\n"
+            "• Từng câu đơn (Khuyến nghị): Tách từng câu hoàn chỉnh (mỗi câu 1 file, đọc mượt sạch lỗi nhất).\n"
             "• Từng dòng / đoạn: Mỗi đoạn xuống dòng xuất thành 1 file riêng."
         )
         self.cb_clone_split_mode.setEnabled(False)
         self.cb_clone_split_mode.currentIndexChanged.connect(lambda _: self.save_parent_workflows())
-        clone_naming_row.addWidget(self.cb_clone_split_mode)
+        clone_naming_row.addWidget(self.cb_clone_split_mode, stretch=1)
 
         self.cb_clone_naming = QComboBox()
-        self.cb_clone_naming.setFixedHeight(26)
-        self.cb_clone_naming.setStyleSheet("QComboBox { min-height: 18px; padding: 1px 22px 1px 8px; font-size: 11.5px; }")
-        self.cb_clone_naming.addItem("[Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nu-1-en_2.wav)")
-        self.cb_clone_naming.addItem("[STT Tổng]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nam-1-en_2.wav)")
-        self.cb_clone_naming.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_clone_naming.setMinimumContentsLength(14)
-        self.cb_clone_naming.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.cb_clone_naming.setToolTip("Quy tắc đặt tên file lẻ khi tách từng câu")
+        self.cb_clone_naming.setFixedHeight(28)
+        self.cb_clone_naming.setStyleSheet("QComboBox { min-height: 20px; padding: 2px 24px 2px 10px; font-size: 12px; }")
+        self.cb_clone_naming.addItem("[Tên Giọng]_[Lượt].wav")
+        self.cb_clone_naming.addItem("[STT]_[Tên Giọng]_[Lượt].wav")
+        self.cb_clone_naming.setToolTip(
+            "Quy tắc đặt tên file lẻ khi tách từng câu:\n"
+            "• [Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nu-1-en_2.wav)\n"
+            "• [STT]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nam-1-en_2.wav)"
+        )
         self.cb_clone_naming.setEnabled(False)
         self.cb_clone_naming.currentIndexChanged.connect(lambda _: self.save_parent_workflows())
         clone_naming_row.addWidget(self.cb_clone_naming, stretch=1)
         self.clone_naming_row_widget.setVisible(False)
-        clone_chk_row.addWidget(self.clone_naming_row_widget, stretch=1)
-        clone_opt_layout.addLayout(clone_chk_row)
+        clone_opt_layout.addWidget(self.clone_naming_row_widget)
 
 
         output_layout = QHBoxLayout()
@@ -222,6 +219,9 @@ class VoiceCloneTabMixin:
         self.txt_output_wav.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.txt_output_wav.setMinimumWidth(140)
         self.txt_output_wav.setText(self.default_output_dir)
+        self.txt_output_wav.setCursorPosition(0)
+        self.txt_output_wav.setToolTip(self.default_output_dir)
+        self.txt_output_wav.textChanged.connect(lambda t: self.txt_output_wav.setToolTip(t))
         self.txt_output_wav.editingFinished.connect(self.on_output_dir_edited)
         output_layout.addWidget(self.txt_output_wav, stretch=1)
 
@@ -272,17 +272,44 @@ class VoiceCloneTabMixin:
         right_col.setContentsMargins(6, 4, 4, 4)
         right_col.setSpacing(8)
 
-        # 1. Generation Settings Box (Compact 2-Column Grid)
-        gen_box = QGroupBox("🎛️ Generation Settings (Thông Số AI)")
+        # 1. Clean Generation Settings Card (Essential Controls Visible + Collapsible Advanced Sliders)
+        gen_box = QFrame()
+        gen_box.setObjectName("editorCard")
         apply_elevated_shadow(gen_box, blur_radius=32, offset_y=7, alpha=170)
         self.grp_gen_settings = gen_box
         gen_main_layout = QVBoxLayout(gen_box)
-        gen_main_layout.setContentsMargins(10, 8, 10, 8)
-        gen_main_layout.setSpacing(6)
+        gen_main_layout.setContentsMargins(12, 9, 12, 9)
+        gen_main_layout.setSpacing(7)
 
-        # Top rows: Language + Fast Transfer on Row 1; Denoise / Preprocess / Postprocess on Row 2 (Zero truncation!)
+        gen_hdr_row = QHBoxLayout()
+        gen_hdr_row.setSpacing(8)
+        lbl_gen_hdr = QLabel("🎛️ Generation Settings (Thông Số AI)")
+        lbl_gen_hdr.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        gen_hdr_row.addWidget(lbl_gen_hdr)
+        gen_hdr_row.addStretch()
+
+        self.chk_fast_transfer = QCheckBox("⚡ Tải siêu tốc")
+        self.chk_fast_transfer.setChecked(True)
+        self.chk_fast_transfer.setToolTip(
+            "Bật để nén âm thanh tối ưu khi tải từ Colab về máy qua Cloudflare (giảm 80% dung lượng, tải file 1 tiếng chỉ mất ~10 giây).\n"
+            "File lưu vào máy vẫn là .wav 24kHz chuẩn chỉnh sắc nét.\n"
+            "Bỏ tích nếu muốn truyền tải 100% FLAC Lossless nguyên bản."
+        )
+        gen_hdr_row.addWidget(self.chk_fast_transfer)
+
+        self.btn_clone_adv_toggle = QPushButton("⚙️ Nâng cao ▸")
+        self.btn_clone_adv_toggle.setProperty("class", "btnSecondary")
+        self.btn_clone_adv_toggle.setCheckable(True)
+        self.btn_clone_adv_toggle.setChecked(False)
+        self.btn_clone_adv_toggle.setStyleSheet("QPushButton { padding: 3px 10px; font-size: 11.5px; }")
+        self.btn_clone_adv_toggle.setToolTip("Mở / Thu gọn các thanh trượt AI chuyên sâu (Steps, Guidance, t_shift, Layer Pen, Temp)")
+        self.btn_clone_adv_toggle.clicked.connect(self._toggle_clone_advanced_settings)
+        gen_hdr_row.addWidget(self.btn_clone_adv_toggle)
+        gen_main_layout.addLayout(gen_hdr_row)
+
+        # Top row 1: Language + Prosody Preset on one crisp row
         top_row1 = QHBoxLayout()
-        top_row1.setSpacing(10)
+        top_row1.setSpacing(8)
 
         lbl_lang = QLabel("Language:")
         lbl_lang.setStyleSheet("font-weight: 600; font-size: 12px;")
@@ -291,7 +318,7 @@ class VoiceCloneTabMixin:
         self.cb_lang = QComboBox()
         self.cb_lang.addItems(["Auto", "Vietnamese", "English"])
         self.cb_lang.setCurrentText("Auto")
-        self.cb_lang.setMinimumWidth(115)
+        self.cb_lang.setMinimumWidth(105)
         self.cb_lang.setToolTip(
             "• Auto (Khuyên dùng cho bản tin bóng đá / song ngữ): Câu thuần Việt khóa Vietnamese (WER 0.0259), "
             "câu thuần Anh khóa English, câu Việt xen tên CLB/cầu thủ Anh-Âu tự chuyển chế độ song ngữ mượt trong 1 hơi đọc.\n"
@@ -299,47 +326,10 @@ class VoiceCloneTabMixin:
             "• English: Đọc thuần Tiếng Anh."
         )
         top_row1.addWidget(self.cb_lang)
-        top_row1.addStretch()
 
-        self.chk_fast_transfer = QCheckBox("⚡ Tải siêu tốc (Fast)")
-        self.chk_fast_transfer.setChecked(True)
-        self.chk_fast_transfer.setToolTip(
-            "Bật để nén âm thanh tối ưu khi tải từ Colab về máy qua Cloudflare (giảm 80% dung lượng, tải file 1 tiếng chỉ mất ~10 giây).\n"
-            "File lưu vào máy vẫn là .wav 24kHz chuẩn chỉnh sắc nét.\n"
-            "Bỏ tích nếu muốn truyền tải 100% FLAC Lossless nguyên bản."
-        )
-        top_row1.addWidget(self.chk_fast_transfer)
-        gen_main_layout.addLayout(top_row1)
-
-        top_row2 = QHBoxLayout()
-        top_row2.setSpacing(12)
-        self.chk_denoise = QCheckBox("Denoise")
-        self.chk_denoise.setChecked(True)
-        self.chk_preprocess = QCheckBox("Preprocess")
-        self.chk_preprocess.setChecked(True)
-        self.chk_postprocess = QCheckBox("Postprocess")
-        self.chk_postprocess.setChecked(True)
-        self.chk_auto_qa = QCheckBox("🛡️ Auto-QA")
-        self.chk_auto_qa.setChecked(True)
-        self.chk_auto_qa.setToolTip(
-            "Tự động kiểm duyệt 2 lớp trên GPU Colab/Kaggle sau khi sinh từng câu:\n"
-            "• Lớp 1 (Sóng âm): Phát hiện khựng/ngắt nghỉ vô lý giữa cụm từ → tự siết nhịp đọc lại.\n"
-            "• Lớp 2 (Whisper ASR): Phát hiện nuốt chữ ('trăm', 'phẩy'), sai chính tả hoặc lặp chữ → tự đọc lại tối đa 2 lượt và chọn bản chuẩn nhất."
-        )
-        self.chk_auto_qa.toggled.connect(lambda _: self.save_parent_workflows())
-
-        top_row2.addWidget(self.chk_denoise)
-        top_row2.addWidget(self.chk_preprocess)
-        top_row2.addWidget(self.chk_postprocess)
-        top_row2.addWidget(self.chk_auto_qa)
-        top_row2.addStretch()
-        gen_main_layout.addLayout(top_row2)
-
-        top_row3 = QHBoxLayout()
-        top_row3.setSpacing(8)
-        lbl_preset = QLabel("Nhịp điệu AI:")
+        lbl_preset = QLabel("Nhịp điệu:")
         lbl_preset.setStyleSheet("font-weight: 600; font-size: 12px;")
-        top_row3.addWidget(lbl_preset)
+        top_row1.addWidget(lbl_preset)
         self.cb_prosody_preset = QComboBox()
         self.cb_prosody_preset.addItem("🎙️ BLV Tin Nóng / Thể Thao (Cảm xúc)", "sports_news")
         self.cb_prosody_preset.addItem("✨ Kể Chuyện / Tự Sự (Truyền cảm)", "storytelling")
@@ -352,11 +342,59 @@ class VoiceCloneTabMixin:
             "• Chuẩn Mực: Ổn định cao cho đọc tài liệu kỹ thuật."
         )
         self.cb_prosody_preset.currentIndexChanged.connect(self._on_prosody_preset_changed)
-        top_row3.addWidget(self.cb_prosody_preset, stretch=1)
-        gen_main_layout.addLayout(top_row3)
+        top_row1.addWidget(self.cb_prosody_preset, stretch=1)
+        gen_main_layout.addLayout(top_row1)
 
-        # Sliders 2 Columns
-        sliders_layout = QHBoxLayout()
+        # Top row 2: 4 Clean Feature Toggles
+        top_row2 = QHBoxLayout()
+        top_row2.setSpacing(14)
+        self.chk_denoise = QCheckBox("Denoise")
+        self.chk_denoise.setChecked(True)
+        self.chk_preprocess = QCheckBox("Preprocess")
+        self.chk_preprocess.setChecked(True)
+        self.chk_postprocess = QCheckBox("Postprocess")
+        self.chk_postprocess.setChecked(True)
+        self.chk_auto_qa = QCheckBox("🛡️ Auto-QA")
+        self.chk_auto_qa.setChecked(True)
+        self.chk_auto_qa.setToolTip(
+            "Tự động kiểm duyệt 3 lớp trên GPU Colab/Kaggle sau khi sinh từng câu:\n"
+            "• Lớp 1 (Sóng âm): Phát hiện khựng/ngắt nghỉ vô lý giữa cụm từ → tự siết nhịp đọc lại.\n"
+            "• Lớp 2 (Cao độ F0): Phát hiện vụt âm / méo giọng đột biến.\n"
+            "• Lớp 3 (Whisper ASR): Phát hiện nuốt chữ, sai số liệu hoặc lặp từ → tự đọc lại tối đa 2 lượt."
+        )
+        self.chk_auto_qa.toggled.connect(lambda _: self.save_parent_workflows())
+
+        top_row2.addWidget(self.chk_denoise)
+        top_row2.addWidget(self.chk_preprocess)
+        top_row2.addWidget(self.chk_postprocess)
+        top_row2.addWidget(self.chk_auto_qa)
+        top_row2.addStretch()
+        gen_main_layout.addLayout(top_row2)
+
+        # Essential Primary Slider: Speed (always visible, full width for precise adjustment)
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(8)
+        lbl_speed_title = QLabel("Speed:")
+        lbl_speed_title.setStyleSheet("font-weight: 600; font-size: 12px;")
+        lbl_speed_title.setMinimumWidth(52)
+        self.slider_speed = QSlider(Qt.Horizontal)
+        self.slider_speed.setRange(50, 150)
+        self.slider_speed.setValue(100)
+        self.lbl_speed = QLabel("1.00")
+        self.lbl_speed.setProperty("pill", "true")
+        self.lbl_speed.setAlignment(Qt.AlignCenter)
+        self.lbl_speed.setMinimumWidth(40)
+        self.slider_speed.valueChanged.connect(self.on_speed_value_changed)
+        self.slider_speed.sliderReleased.connect(self.save_parent_workflows)
+        speed_row.addWidget(lbl_speed_title)
+        speed_row.addWidget(self.slider_speed, stretch=1)
+        speed_row.addWidget(self.lbl_speed)
+        gen_main_layout.addLayout(speed_row)
+
+        # Collapsible Advanced Sliders Drawer (hidden by default so Batch Queue has generous height)
+        self.clone_adv_container = QWidget()
+        sliders_layout = QHBoxLayout(self.clone_adv_container)
+        sliders_layout.setContentsMargins(0, 4, 0, 0)
         sliders_layout.setSpacing(12)
 
         # Left Column Sliders
@@ -379,21 +417,6 @@ class VoiceCloneTabMixin:
         h_steps.addWidget(self.slider_steps)
         h_steps.addWidget(self.lbl_steps)
         col1_form.addRow("Steps", h_steps)
-
-        # Speed
-        self.slider_speed = QSlider(Qt.Horizontal)
-        self.slider_speed.setRange(50, 150)
-        self.slider_speed.setValue(100)
-        self.lbl_speed = QLabel("1.00")
-        self.lbl_speed.setProperty("pill", "true")
-        self.lbl_speed.setAlignment(Qt.AlignCenter)
-        self.lbl_speed.setMinimumWidth(36)
-        self.slider_speed.valueChanged.connect(self.on_speed_value_changed)
-        self.slider_speed.sliderReleased.connect(self.save_parent_workflows)
-        h_speed = QHBoxLayout()
-        h_speed.addWidget(self.slider_speed)
-        h_speed.addWidget(self.lbl_speed)
-        col1_form.addRow("Speed", h_speed)
 
         # Guidance
         self.slider_guidance = QSlider(Qt.Horizontal)
@@ -425,6 +448,20 @@ class VoiceCloneTabMixin:
         h_ts.addWidget(self.lbl_t_shift)
         col1_form.addRow("t_shift", h_ts)
 
+        # Duration
+        self.slider_duration = QSlider(Qt.Horizontal)
+        self.slider_duration.setRange(0, 60)
+        self.slider_duration.setValue(0)
+        self.lbl_duration = QLabel("Auto")
+        self.lbl_duration.setProperty("pill", "true")
+        self.lbl_duration.setAlignment(Qt.AlignCenter)
+        self.lbl_duration.setMinimumWidth(36)
+        self.slider_duration.valueChanged.connect(lambda v: self.lbl_duration.setText(f"{v}s" if v > 0 else "Auto"))
+        h_dur = QHBoxLayout()
+        h_dur.addWidget(self.slider_duration)
+        h_dur.addWidget(self.lbl_duration)
+        col1_form.addRow("Duration", h_dur)
+
         sliders_layout.addLayout(col1_form, stretch=1)
 
         # Right Column Sliders
@@ -447,20 +484,6 @@ class VoiceCloneTabMixin:
         h_lp.addWidget(self.slider_layer_penalty)
         h_lp.addWidget(self.lbl_layer_penalty)
         col2_form.addRow("Layer Pen", h_lp)
-
-        # Duration
-        self.slider_duration = QSlider(Qt.Horizontal)
-        self.slider_duration.setRange(0, 60)
-        self.slider_duration.setValue(0)
-        self.lbl_duration = QLabel("Auto")
-        self.lbl_duration.setProperty("pill", "true")
-        self.lbl_duration.setAlignment(Qt.AlignCenter)
-        self.lbl_duration.setMinimumWidth(36)
-        self.slider_duration.valueChanged.connect(lambda v: self.lbl_duration.setText(f"{v}s" if v > 0 else "Auto"))
-        h_dur = QHBoxLayout()
-        h_dur.addWidget(self.slider_duration)
-        h_dur.addWidget(self.lbl_duration)
-        col2_form.addRow("Duration", h_dur)
 
         # Pos Temp
         self.slider_pos_temp = QSlider(Qt.Horizontal)
@@ -500,17 +523,23 @@ class VoiceCloneTabMixin:
         col2_form.addRow("Class Temp", h_ct)
 
         sliders_layout.addLayout(col2_form, stretch=1)
-        gen_main_layout.addLayout(sliders_layout)
+        self.clone_adv_container.setVisible(False)
+        gen_main_layout.addWidget(self.clone_adv_container)
 
         right_col.addWidget(gen_box)
 
-        # 2. Batch Script Queue Box (.txt)
-        queue_box = QGroupBox("📋 Hàng Chờ Kịch Bản Hàng Loạt (.txt)")
+        # 2. Batch Script Queue Card (.txt)
+        queue_box = QFrame()
+        queue_box.setObjectName("editorCard")
         apply_elevated_shadow(queue_box, blur_radius=32, offset_y=7, alpha=170)
         self.grp_batch_queue = queue_box
         queue_layout = QVBoxLayout(queue_box)
-        queue_layout.setContentsMargins(10, 10, 10, 10)
+        queue_layout.setContentsMargins(12, 9, 12, 9)
         queue_layout.setSpacing(6)
+
+        lbl_queue_hdr = QLabel("📋 Hàng Chờ Kịch Bản Hàng Loạt (.txt)")
+        lbl_queue_hdr.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        queue_layout.addWidget(lbl_queue_hdr)
 
         # Action Button Toolbar
         q_btn_bar = QHBoxLayout()
@@ -593,6 +622,14 @@ class VoiceCloneTabMixin:
 
         self.tabs.addTab(tab, "Voice clone")
 
+    def _toggle_clone_advanced_settings(self, checked: bool = False):
+        vis = bool(checked)
+        if hasattr(self, "clone_adv_container"):
+            self.clone_adv_container.setVisible(vis)
+        if hasattr(self, "btn_clone_adv_toggle"):
+            self.btn_clone_adv_toggle.setChecked(vis)
+            self.btn_clone_adv_toggle.setText("⚙️ Nâng cao ▾" if vis else "⚙️ Nâng cao ▸")
+
     def _on_clone_merge_toggled(self, checked: bool):
         if hasattr(self, 'chk_clone_split'):
             self.chk_clone_split.blockSignals(True)
@@ -605,8 +642,6 @@ class VoiceCloneTabMixin:
             self.cb_clone_naming.setEnabled(is_split)
         if hasattr(self, 'clone_naming_row_widget'):
             self.clone_naming_row_widget.setVisible(is_split)
-        if hasattr(self, 'clone_chk_spacer'):
-            self.clone_chk_spacer.setVisible(not is_split)
         self.save_parent_workflows()
 
     def _on_clone_split_toggled(self, checked: bool):
@@ -620,14 +655,15 @@ class VoiceCloneTabMixin:
             self.cb_clone_naming.setEnabled(checked)
         if hasattr(self, 'clone_naming_row_widget'):
             self.clone_naming_row_widget.setVisible(checked)
-        if hasattr(self, 'clone_chk_spacer'):
-            self.clone_chk_spacer.setVisible(not checked)
         self.save_parent_workflows()
 
     def _on_prosody_preset_changed(self):
         if not hasattr(self, "cb_prosody_preset"):
             return
         mode = self.cb_prosody_preset.currentData()
+        if mode == "custom":
+            self._toggle_clone_advanced_settings(True)
+            return
         presets = {
             "sports_news": {"steps": 32, "speed": 105, "guidance": 20, "t_shift": 10, "layer": 50, "pos_temp": 30, "class_temp": 0},
             "storytelling": {"steps": 32, "speed": 100, "guidance": 20, "t_shift": 10, "layer": 50, "pos_temp": 24, "class_temp": 0},

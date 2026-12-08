@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QLineEdit, QListWidget, QListWidgetItem,
     QStackedWidget, QFileDialog, QMessageBox, QFrame, QInputDialog,
     QAbstractItemView, QSplitter, QDialog, QComboBox, QSlider,
-    QAbstractSpinBox, QAbstractScrollArea
+    QAbstractSpinBox, QAbstractScrollArea, QMenu, QSizePolicy
 )
 
 from omnivoice.gui.styles import (
@@ -169,106 +169,144 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(8, 8, 8, 8)
         main_layout.setSpacing(8)
 
-        # Top Hero Header Bar: App Title, Aurora Badge & Global Utilities
+        # Top Hero Header Bar: Compact Zero-Truncation Studio Toolbar
         header_frame = QFrame()
         header_frame.setObjectName("heroHeaderFrame")
         top_bar = QHBoxLayout(header_frame)
-        top_bar.setContentsMargins(14, 8, 14, 8)
-        top_bar.setSpacing(8)
+        top_bar.setContentsMargins(12, 7, 12, 7)
+        top_bar.setSpacing(6)
+
+        self.btn_toggle_sidebar = QPushButton("☰")
+        self.btn_toggle_sidebar.setProperty("class", "btnSecondary")
+        self.btn_toggle_sidebar.setCheckable(True)
+        self.btn_toggle_sidebar.setChecked(True)
+        self.btn_toggle_sidebar.setFixedSize(38, 30)
+        self.btn_toggle_sidebar.setStyleSheet("QPushButton { padding: 4px 6px; font-size: 13px; }")
+        self.btn_toggle_sidebar.setToolTip("Ẩn / Hiện danh sách Workflow (Ctrl+B)")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        top_bar.addWidget(self.btn_toggle_sidebar)
 
         lbl_app_title = QLabel(
             "🎙️ <span style='color: #3b82f6; font-weight: 800;'>G-OMNIVOICE</span> "
             "<span style='font-weight: 700;'>STUDIO</span>"
         )
-        lbl_app_title.setStyleSheet("font-size: 15.5px; letter-spacing: 0.5px; background: transparent;")
+        lbl_app_title.setStyleSheet("font-size: 14.5px; letter-spacing: 0.3px; background: transparent;")
         top_bar.addWidget(lbl_app_title)
 
-        self.lbl_edition_badge = QLabel("VIỆT · ANH CORE")
+        self.lbl_edition_badge = QLabel("VN · EN")
         top_bar.addWidget(self.lbl_edition_badge)
         self._apply_main_theme_tokens()
 
         top_bar.addStretch()
 
-        btn_voice_lib_top = QPushButton("🎧 Thư Viện Giọng Nói (Voice Library)")
+        def _fix_hdr_btn(btn):
+            btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            btn.setMinimumHeight(30)
+            return btn
+
+        btn_voice_lib_top = _fix_hdr_btn(QPushButton("🎧 Thư Viện"))
         btn_voice_lib_top.setProperty("class", "btnPrimaryAction")
         btn_voice_lib_top.setToolTip("Xem toàn bộ kho giọng nói Tiếng Việt & Tiếng Anh, nghe thử và quản lý (Ctrl+L)")
         btn_voice_lib_top.clicked.connect(self.open_voice_library_dialog)
+        self.btn_voice_lib_top = btn_voice_lib_top
 
-        btn_create_voice_top = QPushButton("🧬 Tạo Giọng Mẫu (Create Voice)")
+        btn_create_voice_top = _fix_hdr_btn(QPushButton("🧬 Tạo Giọng"))
         btn_create_voice_top.setProperty("class", "btnSecondary")
+        btn_create_voice_top.setToolTip("Mở phòng thu tạo giọng mẫu mới (tách nhạc nền Demucs, Whisper ASR)")
         btn_create_voice_top.clicked.connect(self.open_create_voice_dialog)
+        self.btn_create_voice_top = btn_create_voice_top
 
-        btn_lexicon_top = QPushButton("📖 Phiên Âm && Biểu Cảm")
+        btn_lexicon_top = _fix_hdr_btn(QPushButton("📖 Phiên Âm"))
         btn_lexicon_top.setProperty("class", "btnSecondary")
         btn_lexicon_top.setToolTip("Quản lý Từ điển phát âm toàn cục và 13 Thẻ biểu cảm gốc (Ctrl+P)")
         btn_lexicon_top.clicked.connect(self.open_lexicon_dialog)
+        self.btn_lexicon_top = btn_lexicon_top
 
-        self.btn_theme_toggle = QPushButton()
+        self.btn_theme_toggle = _fix_hdr_btn(QPushButton())
         self.btn_theme_toggle.setProperty("class", "btnSecondary")
-        self.btn_theme_toggle.setToolTip("Chuyển đổi nhanh giữa Giao diện Tối dịu mắt (Studio Carbon Dark) và Giao diện Sáng ban ngày (Studio Daylight)")
+        self.btn_theme_toggle.setToolTip("Chuyển nhanh Giao diện Tối dịu mắt (Studio Carbon Dark) ↔ Giao diện Sáng (Daylight)")
         self.btn_theme_toggle.clicked.connect(self.toggle_ui_theme)
         self._update_theme_button_label()
 
-        btn_about = QPushButton("📖 About")
-        btn_about.setProperty("class", "btnSecondary")
-        btn_about.clicked.connect(self.show_about)
-        btn_mcp = QPushButton("🔌 Cổng MCP")
-        btn_mcp.setProperty("class", "btnSecondary")
-        btn_mcp.setToolTip("Quản lý kết nối Giao thức MCP (Model Context Protocol) cho Claude Desktop, Cursor, Antigravity...")
-        btn_mcp.clicked.connect(self.show_mcp_dialog)
-        self.btn_hf_key_badge = QPushButton()
+        self.btn_hf_key_badge = _fix_hdr_btn(QPushButton())
         self.btn_hf_key_badge.setCursor(Qt.PointingHandCursor)
         self.btn_hf_key_badge.clicked.connect(self.show_settings)
         self._update_hf_key_badge()
 
-        btn_settings = QPushButton("⚙️ Settings")
+        btn_settings = _fix_hdr_btn(QPushButton("⚙️ Cài đặt"))
         btn_settings.setProperty("class", "btnSecondary")
+        btn_settings.setToolTip("Cấu hình Token HF, Steps mặc định & xuất Notebook READY")
         btn_settings.clicked.connect(self.show_settings)
+        self.btn_settings_top = btn_settings
+
+        self.btn_more_menu = _fix_hdr_btn(QPushButton("⋯"))
+        self.btn_more_menu.setProperty("class", "btnSecondary")
+        self.btn_more_menu.setFixedWidth(38)
+        self.btn_more_menu.setStyleSheet("QPushButton { padding: 4px 6px; font-size: 14px; }")
+        self.btn_more_menu.setToolTip("Cổng MCP Server & Thông tin phiên bản (About)")
+        more_menu = QMenu(self.btn_more_menu)
+        act_mcp = more_menu.addAction("🔌 Cổng kết nối MCP (IDE / Claude)")
+        act_mcp.triggered.connect(self.show_mcp_dialog)
+        act_about = more_menu.addAction("📖 Giới thiệu & Phiên bản (About)")
+        act_about.triggered.connect(self.show_about)
+        self.btn_more_menu.setMenu(more_menu)
 
         top_bar.addWidget(btn_voice_lib_top)
         top_bar.addWidget(btn_create_voice_top)
         top_bar.addWidget(btn_lexicon_top)
         top_bar.addWidget(self.btn_theme_toggle)
-        top_bar.addWidget(btn_about)
-        top_bar.addWidget(btn_mcp)
         top_bar.addWidget(self.btn_hf_key_badge)
         top_bar.addWidget(btn_settings)
+        top_bar.addWidget(self.btn_more_menu)
         apply_elevated_shadow(header_frame, blur_radius=32, offset_y=6, alpha=170)
         main_layout.addWidget(header_frame)
 
         # Global Shortcuts
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.open_voice_library_dialog)
         QShortcut(QKeySequence("Ctrl+P"), self, activated=self.open_lexicon_dialog)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._trigger_sidebar_shortcut)
 
         # Horizontal Splitter: Left Sidebar Card + Right Stacked Workflows
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(6)
+        self.main_splitter = splitter
 
         # Left Sidebar Glass Card
         sidebar_widget = QFrame()
         sidebar_widget.setObjectName("sidebarCard")
+        self.sidebar_widget = sidebar_widget
         apply_elevated_shadow(sidebar_widget, blur_radius=36, offset_y=8, alpha=180)
-        sidebar_widget.setMinimumWidth(215)
-        sidebar_widget.setMaximumWidth(360)
+        sidebar_widget.setMinimumWidth(205)
+        sidebar_widget.setMaximumWidth(340)
         sidebar_layout = QVBoxLayout(sidebar_widget)
         sidebar_layout.setContentsMargins(10, 10, 10, 10)
         sidebar_layout.setSpacing(8)
 
-        # Workflow Action Buttons (+ New Workflow, Delete)
+        # Compact Workflow Toolbar (+ Thêm WF, Đổi tên F2, Xóa)
         wf_btn_row = QHBoxLayout()
-        wf_btn_row.setSpacing(6)
+        wf_btn_row.setSpacing(5)
         self.btn_add_wf = QPushButton("➕ Thêm WF")
         self.btn_add_wf.setProperty("class", "btnNewWorkflow")
         self.btn_add_wf.setToolTip("Tạo thêm một Workflow mới với cấu hình mặc định")
         self.btn_add_wf.clicked.connect(self.add_new_workflow)
 
-        self.btn_del_wf = QPushButton("🗑️ Xóa")
+        self.btn_rename_wf = QPushButton("✏️")
+        self.btn_rename_wf.setProperty("class", "btnRenameWorkflow")
+        self.btn_rename_wf.setFixedWidth(38)
+        self.btn_rename_wf.setStyleSheet("QPushButton { padding: 4px 6px; }")
+        self.btn_rename_wf.setToolTip("Đổi tên Workflow đang chọn (Phím tắt: F2 hoặc nhấp đúp chuột)")
+        self.btn_rename_wf.clicked.connect(self.rename_current_workflow)
+
+        self.btn_del_wf = QPushButton("🗑️")
         self.btn_del_wf.setProperty("class", "btnDeleteWorkflow")
+        self.btn_del_wf.setFixedWidth(38)
+        self.btn_del_wf.setStyleSheet("QPushButton { padding: 4px 6px; }")
         self.btn_del_wf.setToolTip("Xóa Workflow đang chọn khỏi danh sách")
         self.btn_del_wf.clicked.connect(self.delete_current_workflow)
 
-        wf_btn_row.addWidget(self.btn_add_wf, stretch=3)
-        wf_btn_row.addWidget(self.btn_del_wf, stretch=2)
+        wf_btn_row.addWidget(self.btn_add_wf, stretch=1)
+        wf_btn_row.addWidget(self.btn_rename_wf)
+        wf_btn_row.addWidget(self.btn_del_wf)
         sidebar_layout.addLayout(wf_btn_row)
 
         # Label Workflows:
@@ -291,13 +329,6 @@ class MainWindow(QMainWindow):
 
         sidebar_layout.addWidget(self.list_workflows, stretch=1)
 
-        # Quick action row: Rename Workflow
-        self.btn_rename_wf = QPushButton("✏️ Đổi tên Workflow (F2)")
-        self.btn_rename_wf.setProperty("class", "btnRenameWorkflow")
-        self.btn_rename_wf.setToolTip("Đổi tên workflow đang chọn (Phím tắt: F2 hoặc nhấp đúp chuột)")
-        self.btn_rename_wf.clicked.connect(self.rename_current_workflow)
-        sidebar_layout.addWidget(self.btn_rename_wf)
-
         splitter.addWidget(sidebar_widget)
 
         # Right Stacked Workflows
@@ -305,7 +336,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.stack_workflows)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([240, 1060])
+        splitter.setSizes([220, 1080])
 
         main_layout.addWidget(splitter, stretch=1)
 
@@ -471,13 +502,23 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logging.warning(f"Failed to save workflows config: {e}")
 
+    def _trigger_sidebar_shortcut(self):
+        if hasattr(self, "btn_toggle_sidebar"):
+            new_state = not self.btn_toggle_sidebar.isChecked()
+            self.btn_toggle_sidebar.setChecked(new_state)
+            self.toggle_sidebar(new_state)
+
+    def toggle_sidebar(self, checked: bool = True):
+        if hasattr(self, "sidebar_widget"):
+            self.sidebar_widget.setVisible(bool(checked))
+
     def _update_theme_button_label(self):
         cur = self.app_config.get("ui_theme", "dark")
         if hasattr(self, "btn_theme_toggle"):
             if cur == "light":
-                self.btn_theme_toggle.setText("☀️ Sáng (Daylight)")
+                self.btn_theme_toggle.setText("☀️ Sáng")
             else:
-                self.btn_theme_toggle.setText("🛡️ Tối (Dịu Mắt)")
+                self.btn_theme_toggle.setText("🌙 Tối")
 
     def _update_hf_key_badge(self):
         if not hasattr(self, "btn_hf_key_badge"):
@@ -488,7 +529,7 @@ class MainWindow(QMainWindow):
         if hf_tok:
             masked = mask_hf_token(hf_tok)
             user_str = f" (@{hf_user})" if hf_user else ""
-            self.btn_hf_key_badge.setText("🔑 HF Key: Sẵn sàng")
+            self.btn_hf_key_badge.setText("🔑 HF Key")
             self.btn_hf_key_badge.setToolTip(
                 f"Đã lưu Hugging Face Access Key{user_str}: {masked}\n"
                 f"Tự động nhúng khi Copy Colab/Kaggle: {'Bật' if auto_inj else 'Tắt'}\n"
@@ -497,11 +538,11 @@ class MainWindow(QMainWindow):
             self.btn_hf_key_badge.setStyleSheet(
                 "QPushButton { background-color: rgba(16, 185, 129, 0.16); color: #10b981; "
                 "border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 7px; "
-                "padding: 4px 10px; font-size: 11.5px; font-weight: 700; }"
+                "padding: 5px 10px; font-size: 12px; font-weight: 700; }"
                 "QPushButton:hover { background-color: rgba(16, 185, 129, 0.26); }"
             )
         else:
-            self.btn_hf_key_badge.setText("🔑 Chưa cài HF Key")
+            self.btn_hf_key_badge.setText("🔑 Thiếu HF")
             self.btn_hf_key_badge.setToolTip(
                 "Chưa thiết lập Hugging Face Access Key cho G-OmniVoice.\n"
                 "Bấm vào đây để nhập 1 lần — các lần sau tự động dùng bình thường."
@@ -509,7 +550,7 @@ class MainWindow(QMainWindow):
             self.btn_hf_key_badge.setStyleSheet(
                 "QPushButton { background-color: rgba(245, 158, 11, 0.18); color: #f59e0b; "
                 "border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 7px; "
-                "padding: 4px 10px; font-size: 11.5px; font-weight: 700; }"
+                "padding: 5px 10px; font-size: 12px; font-weight: 700; }"
                 "QPushButton:hover { background-color: rgba(245, 158, 11, 0.30); }"
             )
 

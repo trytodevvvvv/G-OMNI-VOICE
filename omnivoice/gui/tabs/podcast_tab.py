@@ -168,8 +168,13 @@ class PodcastTabMixin:
         lbl_multi_naming.setStyleSheet("font-weight: bold; font-size: 12px;")
         multi_naming_row.addWidget(lbl_multi_naming)
         self.cb_multi_naming = QComboBox()
-        self.cb_multi_naming.addItem("[Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nam-1-en_1.wav)")
-        self.cb_multi_naming.addItem("[STT Tổng]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nam-1-en_1.wav)")
+        self.cb_multi_naming.addItem("[Tên Giọng]_[Lượt].wav")
+        self.cb_multi_naming.addItem("[STT]_[Tên Giọng]_[Lượt].wav")
+        self.cb_multi_naming.setToolTip(
+            "Quy tắc đặt tên file lẻ:\n"
+            "• [Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nam-1-en_1.wav)\n"
+            "• [STT]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nam-1-en_1.wav)"
+        )
         self.cb_multi_naming.setEnabled(False)
         self.cb_multi_naming.currentIndexChanged.connect(lambda _: self.save_parent_workflows())
         multi_naming_row.addWidget(self.cb_multi_naming, stretch=1)
@@ -231,41 +236,51 @@ class PodcastTabMixin:
         right_col.setContentsMargins(6, 4, 4, 4)
         right_col.setSpacing(8)
 
-        # 1. Multi-speaker Generation Settings Box (Compact 2-Column Grid)
-        gen_box = QGroupBox("🎛️ Multi-speaker Generation Settings (Thông Số AI)")
+        # 1. Multi-speaker Generation Settings Card (Clean Essentials + Collapsible Advanced Sliders)
+        gen_box = QFrame()
+        gen_box.setObjectName("editorCard")
         apply_elevated_shadow(gen_box, blur_radius=32, offset_y=7, alpha=170)
         self.grp_multi_settings = gen_box
         gen_main_layout = QVBoxLayout(gen_box)
-        gen_main_layout.setContentsMargins(10, 8, 10, 8)
-        gen_main_layout.setSpacing(6)
+        gen_main_layout.setContentsMargins(12, 9, 12, 9)
+        gen_main_layout.setSpacing(7)
+
+        multi_hdr_row = QHBoxLayout()
+        multi_hdr_row.setSpacing(8)
+        lbl_multi_gen_hdr = QLabel("🎛️ Multi-speaker Generation Settings (Thông Số AI)")
+        lbl_multi_gen_hdr.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        multi_hdr_row.addWidget(lbl_multi_gen_hdr)
+        multi_hdr_row.addStretch()
+
+        self.btn_multi_adv_toggle = QPushButton("⚙️ Nâng cao ▸")
+        self.btn_multi_adv_toggle.setProperty("class", "btnSecondary")
+        self.btn_multi_adv_toggle.setCheckable(True)
+        self.btn_multi_adv_toggle.setChecked(False)
+        self.btn_multi_adv_toggle.setStyleSheet("QPushButton { padding: 3px 10px; font-size: 11.5px; }")
+        self.btn_multi_adv_toggle.setToolTip("Mở / Thu gọn các thanh trượt AI chuyên sâu (Steps, Guidance, t_shift, Layer Pen, Temp)")
+        self.btn_multi_adv_toggle.clicked.connect(self._toggle_multi_advanced_settings)
+        multi_hdr_row.addWidget(self.btn_multi_adv_toggle)
+        gen_main_layout.addLayout(multi_hdr_row)
 
         # Top row 1: Language + Pause Slider
         top_row1 = QHBoxLayout()
         top_row1.setSpacing(8)
 
         self.lbl_multi_lang_hdr = QLabel("Language:")
-        self.lbl_multi_lang_hdr.setStyleSheet(f"font-weight: 700; color: {get_theme_tokens()['accent_text']}; font-size: 11px;")
+        self.lbl_multi_lang_hdr.setStyleSheet(f"font-weight: 700; color: {get_theme_tokens()['accent_text']}; font-size: 11.5px;")
         top_row1.addWidget(self.lbl_multi_lang_hdr)
 
         self.cb_multi_lang = QComboBox()
         self.cb_multi_lang.addItems(["Auto", "Vietnamese", "English"])
         self.cb_multi_lang.setCurrentText("Auto")
-        self.cb_multi_lang.setMinimumWidth(85)
+        self.cb_multi_lang.setMinimumWidth(88)
         self.cb_multi_lang.setToolTip(
             "• Auto (Khuyên dùng): Tự động định tuyến từng câu thoại (Thuần Việt / Thuần Anh / Song ngữ Việt-Anh mượt)."
         )
-        self.cb_multi_lang.setStyleSheet("""
-            QComboBox {
-                font-weight: 600;
-                font-size: 11px;
-                padding: 3px 8px;
-                min-width: 75px;
-            }
-        """)
         top_row1.addWidget(self.cb_multi_lang)
 
         self.lbl_multi_pause_hdr = QLabel("Pause:")
-        self.lbl_multi_pause_hdr.setStyleSheet(f"font-weight: 700; color: {get_theme_tokens()['accent_text']}; font-size: 11px;")
+        self.lbl_multi_pause_hdr.setStyleSheet(f"font-weight: 700; color: {get_theme_tokens()['accent_text']}; font-size: 11.5px;")
         top_row1.addWidget(self.lbl_multi_pause_hdr)
 
         self.slider_multi_pause = QSlider(Qt.Horizontal)
@@ -284,7 +299,7 @@ class PodcastTabMixin:
 
         # Top row 2: 3 Checkboxes
         top_row2 = QHBoxLayout()
-        top_row2.setSpacing(8)
+        top_row2.setSpacing(14)
         self.chk_multi_denoise = QCheckBox("Denoise")
         self.chk_multi_denoise.setChecked(True)
         self.chk_multi_preprocess = QCheckBox("Preprocess")
@@ -298,8 +313,30 @@ class PodcastTabMixin:
         top_row2.addStretch()
         gen_main_layout.addLayout(top_row2)
 
-        # Sliders 2 Columns
-        sliders_layout = QHBoxLayout()
+        # Essential Slider: Speed
+        multi_speed_row = QHBoxLayout()
+        multi_speed_row.setSpacing(8)
+        lbl_multi_sp = QLabel("Speed:")
+        lbl_multi_sp.setStyleSheet("font-weight: 600; font-size: 12px;")
+        lbl_multi_sp.setMinimumWidth(52)
+        self.slider_multi_speed = QSlider(Qt.Horizontal)
+        self.slider_multi_speed.setRange(50, 150)
+        self.slider_multi_speed.setValue(100)
+        self.lbl_multi_speed = QLabel("1.00")
+        self.lbl_multi_speed.setProperty("pill", "true")
+        self.lbl_multi_speed.setAlignment(Qt.AlignCenter)
+        self.lbl_multi_speed.setMinimumWidth(40)
+        self.slider_multi_speed.valueChanged.connect(self.on_multi_speed_value_changed)
+        self.slider_multi_speed.sliderReleased.connect(self.save_parent_workflows)
+        multi_speed_row.addWidget(lbl_multi_sp)
+        multi_speed_row.addWidget(self.slider_multi_speed, stretch=1)
+        multi_speed_row.addWidget(self.lbl_multi_speed)
+        gen_main_layout.addLayout(multi_speed_row)
+
+        # Collapsible Advanced Sliders
+        self.multi_adv_container = QWidget()
+        sliders_layout = QHBoxLayout(self.multi_adv_container)
+        sliders_layout.setContentsMargins(0, 4, 0, 0)
         sliders_layout.setSpacing(12)
 
         # Left Column Sliders
@@ -322,21 +359,6 @@ class PodcastTabMixin:
         h_steps.addWidget(self.slider_multi_steps)
         h_steps.addWidget(self.lbl_multi_steps)
         col1_form.addRow("Steps", h_steps)
-
-        # Speed
-        self.slider_multi_speed = QSlider(Qt.Horizontal)
-        self.slider_multi_speed.setRange(50, 150)
-        self.slider_multi_speed.setValue(100)
-        self.lbl_multi_speed = QLabel("1.00")
-        self.lbl_multi_speed.setProperty("pill", "true")
-        self.lbl_multi_speed.setAlignment(Qt.AlignCenter)
-        self.lbl_multi_speed.setMinimumWidth(36)
-        self.slider_multi_speed.valueChanged.connect(self.on_multi_speed_value_changed)
-        self.slider_multi_speed.sliderReleased.connect(self.save_parent_workflows)
-        h_speed = QHBoxLayout()
-        h_speed.addWidget(self.slider_multi_speed)
-        h_speed.addWidget(self.lbl_multi_speed)
-        col1_form.addRow("Speed", h_speed)
 
         # Guidance
         self.slider_multi_guidance = QSlider(Qt.Horizontal)
@@ -420,7 +442,8 @@ class PodcastTabMixin:
         col2_form.addRow("Class Temp", h_ct)
 
         sliders_layout.addLayout(col2_form, stretch=1)
-        gen_main_layout.addLayout(sliders_layout)
+        self.multi_adv_container.setVisible(False)
+        gen_main_layout.addWidget(self.multi_adv_container)
 
         right_col.addWidget(gen_box)
 
@@ -517,6 +540,14 @@ class PodcastTabMixin:
             self.lbl_multi_lang_hdr.setStyleSheet(f"font-weight: 700; color: {t['accent_text']}; font-size: 11px;")
         if hasattr(self, "lbl_multi_pause_hdr"):
             self.lbl_multi_pause_hdr.setStyleSheet(f"font-weight: 700; color: {t['accent_text']}; font-size: 11px;")
+
+    def _toggle_multi_advanced_settings(self, checked: bool = False):
+        vis = bool(checked)
+        if hasattr(self, "multi_adv_container"):
+            self.multi_adv_container.setVisible(vis)
+        if hasattr(self, "btn_multi_adv_toggle"):
+            self.btn_multi_adv_toggle.setChecked(vis)
+            self.btn_multi_adv_toggle.setText("⚙️ Nâng cao ▾" if vis else "⚙️ Nâng cao ▸")
 
     def _on_multi_merge_toggled(self, checked: bool):
         if hasattr(self, 'chk_multi_split'):

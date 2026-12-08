@@ -122,8 +122,13 @@ class VoiceSrtTabMixin:
         lbl_srt_naming.setStyleSheet("font-weight: 600; font-size: 12px;")
         srt_naming_row.addWidget(lbl_srt_naming)
         self.cb_srt_naming = QComboBox()
-        self.cb_srt_naming.addItem("[Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nu-1-en_2.wav)")
-        self.cb_srt_naming.addItem("[STT Câu]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nu-1-en_2.wav)")
+        self.cb_srt_naming.addItem("[Tên Giọng]_[Lượt].wav")
+        self.cb_srt_naming.addItem("[STT]_[Tên Giọng]_[Lượt].wav")
+        self.cb_srt_naming.setToolTip(
+            "Quy tắc đặt tên file lẻ:\n"
+            "• [Tên Giọng]_[Lượt].wav (vd: nu-1-en_1.wav, nu-1-en_2.wav)\n"
+            "• [STT]_[Tên Giọng]_[Lượt].wav (vd: 001_nu-1-en_1.wav, 002_nam-1-en_2.wav)"
+        )
         self.cb_srt_naming.setEnabled(False)
         self.cb_srt_naming.currentIndexChanged.connect(lambda _: self.save_parent_workflows())
         srt_naming_row.addWidget(self.cb_srt_naming, stretch=1)
@@ -183,15 +188,39 @@ class VoiceSrtTabMixin:
         right_col.setContentsMargins(6, 4, 4, 4)
         right_col.setSpacing(8)
 
-        # 1. SRT Generation Settings Box (Compact 2-Column Grid)
-        gen_box = QGroupBox("🎛️ SRT Generation Settings (Thông Số AI)")
+        # 1. SRT Generation Settings Card (Clean Essentials + Collapsible Advanced Sliders)
+        gen_box = QFrame()
+        gen_box.setObjectName("editorCard")
         apply_elevated_shadow(gen_box, blur_radius=32, offset_y=7, alpha=170)
         self.grp_srt_settings = gen_box
         gen_main_layout = QVBoxLayout(gen_box)
-        gen_main_layout.setContentsMargins(10, 8, 10, 8)
-        gen_main_layout.setSpacing(6)
+        gen_main_layout.setContentsMargins(12, 9, 12, 9)
+        gen_main_layout.setSpacing(7)
 
-        # Top rows: Language + Fast Transfer on Row 1; Denoise / Preprocess / Postprocess on Row 2
+        srt_hdr_row = QHBoxLayout()
+        srt_hdr_row.setSpacing(8)
+        lbl_srt_gen_hdr = QLabel("🎛️ SRT Generation Settings (Thông Số AI)")
+        lbl_srt_gen_hdr.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        srt_hdr_row.addWidget(lbl_srt_gen_hdr)
+        srt_hdr_row.addStretch()
+
+        self.chk_srt_fast_transfer = QCheckBox("⚡ Tải siêu tốc")
+        self.chk_srt_fast_transfer.setChecked(True)
+        self.chk_srt_fast_transfer.setToolTip(
+            "Nén các phân đoạn phụ đề SRT siêu tốc khi truyền tải qua Cloudflare."
+        )
+        srt_hdr_row.addWidget(self.chk_srt_fast_transfer)
+
+        self.btn_srt_adv_toggle = QPushButton("⚙️ Nâng cao ▸")
+        self.btn_srt_adv_toggle.setProperty("class", "btnSecondary")
+        self.btn_srt_adv_toggle.setCheckable(True)
+        self.btn_srt_adv_toggle.setChecked(False)
+        self.btn_srt_adv_toggle.setStyleSheet("QPushButton { padding: 3px 10px; font-size: 11.5px; }")
+        self.btn_srt_adv_toggle.setToolTip("Mở / Thu gọn các thanh trượt AI chuyên sâu (Steps, Guidance, t_shift, Layer Pen, Temp)")
+        self.btn_srt_adv_toggle.clicked.connect(self._toggle_srt_advanced_settings)
+        srt_hdr_row.addWidget(self.btn_srt_adv_toggle)
+        gen_main_layout.addLayout(srt_hdr_row)
+
         top_row1 = QHBoxLayout()
         top_row1.setSpacing(10)
 
@@ -210,16 +239,6 @@ class VoiceSrtTabMixin:
         top_row1.addWidget(self.cb_srt_lang)
         top_row1.addStretch()
 
-        self.chk_srt_fast_transfer = QCheckBox("⚡ Tải siêu tốc (Fast)")
-        self.chk_srt_fast_transfer.setChecked(True)
-        self.chk_srt_fast_transfer.setToolTip(
-            "Nén các phân đoạn phụ đề SRT siêu tốc khi truyền tải qua Cloudflare."
-        )
-        top_row1.addWidget(self.chk_srt_fast_transfer)
-        gen_main_layout.addLayout(top_row1)
-
-        top_row2 = QHBoxLayout()
-        top_row2.setSpacing(14)
         self.chk_srt_denoise = QCheckBox("Denoise")
         self.chk_srt_denoise.setChecked(True)
         self.chk_srt_preprocess = QCheckBox("Preprocess")
@@ -227,14 +246,35 @@ class VoiceSrtTabMixin:
         self.chk_srt_postprocess = QCheckBox("Postprocess")
         self.chk_srt_postprocess.setChecked(True)
 
-        top_row2.addWidget(self.chk_srt_denoise)
-        top_row2.addWidget(self.chk_srt_preprocess)
-        top_row2.addWidget(self.chk_srt_postprocess)
-        top_row2.addStretch()
-        gen_main_layout.addLayout(top_row2)
+        top_row1.addWidget(self.chk_srt_denoise)
+        top_row1.addWidget(self.chk_srt_preprocess)
+        top_row1.addWidget(self.chk_srt_postprocess)
+        gen_main_layout.addLayout(top_row1)
 
-        # Sliders 2 Columns
-        sliders_layout = QHBoxLayout()
+        # Essential Slider: Speed
+        srt_speed_row = QHBoxLayout()
+        srt_speed_row.setSpacing(8)
+        lbl_srt_sp = QLabel("Speed:")
+        lbl_srt_sp.setStyleSheet("font-weight: 600; font-size: 12px;")
+        lbl_srt_sp.setMinimumWidth(52)
+        self.slider_srt_speed = QSlider(Qt.Horizontal)
+        self.slider_srt_speed.setRange(50, 150)
+        self.slider_srt_speed.setValue(100)
+        self.lbl_srt_speed = QLabel("1.00")
+        self.lbl_srt_speed.setProperty("pill", "true")
+        self.lbl_srt_speed.setAlignment(Qt.AlignCenter)
+        self.lbl_srt_speed.setMinimumWidth(40)
+        self.slider_srt_speed.valueChanged.connect(self.on_srt_speed_value_changed)
+        self.slider_srt_speed.sliderReleased.connect(self.save_parent_workflows)
+        srt_speed_row.addWidget(lbl_srt_sp)
+        srt_speed_row.addWidget(self.slider_srt_speed, stretch=1)
+        srt_speed_row.addWidget(self.lbl_srt_speed)
+        gen_main_layout.addLayout(srt_speed_row)
+
+        # Collapsible Advanced Sliders
+        self.srt_adv_container = QWidget()
+        sliders_layout = QHBoxLayout(self.srt_adv_container)
+        sliders_layout.setContentsMargins(0, 4, 0, 0)
         sliders_layout.setSpacing(12)
 
         # Left Column Sliders
@@ -257,21 +297,6 @@ class VoiceSrtTabMixin:
         h_steps.addWidget(self.slider_srt_steps)
         h_steps.addWidget(self.lbl_srt_steps)
         col1_form.addRow("Steps", h_steps)
-
-        # Speed
-        self.slider_srt_speed = QSlider(Qt.Horizontal)
-        self.slider_srt_speed.setRange(50, 150)
-        self.slider_srt_speed.setValue(100)
-        self.lbl_srt_speed = QLabel("1.00")
-        self.lbl_srt_speed.setProperty("pill", "true")
-        self.lbl_srt_speed.setAlignment(Qt.AlignCenter)
-        self.lbl_srt_speed.setMinimumWidth(36)
-        self.slider_srt_speed.valueChanged.connect(self.on_srt_speed_value_changed)
-        self.slider_srt_speed.sliderReleased.connect(self.save_parent_workflows)
-        h_speed = QHBoxLayout()
-        h_speed.addWidget(self.slider_srt_speed)
-        h_speed.addWidget(self.lbl_srt_speed)
-        col1_form.addRow("Speed", h_speed)
 
         # Guidance
         self.slider_srt_guidance = QSlider(Qt.Horizontal)
@@ -355,7 +380,8 @@ class VoiceSrtTabMixin:
         col2_form.addRow("Class Temp", h_ct)
 
         sliders_layout.addLayout(col2_form, stretch=1)
-        gen_main_layout.addLayout(sliders_layout)
+        self.srt_adv_container.setVisible(False)
+        gen_main_layout.addWidget(self.srt_adv_container)
 
         right_col.addWidget(gen_box)
 
@@ -445,6 +471,14 @@ class VoiceSrtTabMixin:
         tab_layout.addWidget(self.srt_splitter)
 
         self.tabs.addTab(tab, "Voice srt")
+
+    def _toggle_srt_advanced_settings(self, checked: bool = False):
+        vis = bool(checked)
+        if hasattr(self, "srt_adv_container"):
+            self.srt_adv_container.setVisible(vis)
+        if hasattr(self, "btn_srt_adv_toggle"):
+            self.btn_srt_adv_toggle.setChecked(vis)
+            self.btn_srt_adv_toggle.setText("⚙️ Nâng cao ▾" if vis else "⚙️ Nâng cao ▸")
 
     def _on_srt_merge_toggled(self, checked: bool):
         if hasattr(self, 'chk_srt_split'):

@@ -1040,6 +1040,60 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             self.assertEqual(re_sr, 24000)
             self.assertEqual(len(re_wav), int(12000 + round(0.35 * 24000) + 24000))
 
+    def test_ui_layout_no_header_truncation_and_collapsible_drawers(self):
+        from omnivoice.gui.main_window import MainWindow
+
+        win = MainWindow()
+        win.resize(1260, 760)
+        win.show()
+        self.app.processEvents()
+
+        # 1. All header buttons retain full sizeHint width (no truncated text at min width 1260px)
+        for btn in (
+            win.btn_toggle_sidebar,
+            win.btn_voice_lib_top,
+            win.btn_create_voice_top,
+            win.btn_lexicon_top,
+            win.btn_theme_toggle,
+            win.btn_hf_key_badge,
+            win.btn_more_menu,
+        ):
+            self.assertGreaterEqual(
+                btn.width(),
+                btn.sizeHint().width(),
+                f"Header button clipped: {btn.text()} ({btn.width()} < {btn.sizeHint().width()})",
+            )
+
+        # 2. Sidebar collapses/expands cleanly
+        self.assertTrue(win.sidebar_widget.isVisible())
+        win.btn_toggle_sidebar.click()
+        self.app.processEvents()
+        self.assertFalse(win.sidebar_widget.isVisible())
+        win.btn_toggle_sidebar.click()
+        self.app.processEvents()
+        self.assertTrue(win.sidebar_widget.isVisible())
+
+        # 3. Workflow telemetry log & advanced settings drawers are collapsible and do not clip naming combo
+        wf = win.workflows[0]
+        self.assertFalse(wf.log_console.isVisible())
+        wf.btn_toggle_logs.click()
+        self.app.processEvents()
+        self.assertTrue(wf.log_console.isVisible())
+        wf.btn_toggle_logs.click()
+
+        self.assertFalse(wf.clone_adv_container.isVisible())
+        wf.btn_clone_adv_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(wf.clone_adv_container.isVisible())
+
+        wf.chk_clone_split.setChecked(True)
+        self.app.processEvents()
+        self.assertTrue(wf.clone_naming_row_widget.isVisible())
+        self.assertGreaterEqual(wf.cb_clone_naming.width(), 180)
+        wf.chk_clone_merge.setChecked(True)
+
+        win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

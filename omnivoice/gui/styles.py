@@ -642,6 +642,10 @@ QFrame#heroHeaderFrame {
     border-radius: 10px;
 }
 
+QFrame#heroHeaderFrame QPushButton {
+    padding: 5px 10px;
+}
+
 QFrame#sidebarCard {
     background-color: #171a21;
     border: 1px solid #262b36;
@@ -1205,6 +1209,31 @@ QToolTip {
     font-size: 11.5px;
 }
 
+QPushButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+QMenu {
+    background-color: #1c202a;
+    color: #e5e7eb;
+    border: 1px solid #3b82f6;
+    border-radius: 8px;
+    padding: 5px;
+}
+
+QMenu::item {
+    padding: 7px 14px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+QMenu::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+
 QSplitter::handle {
     background-color: transparent;
 }
@@ -1279,6 +1308,10 @@ QFrame#heroHeaderFrame, QFrame#sidebarCard, QFrame#tabNavDock, QFrame#editorCard
     background-color: #ffffff;
     border: 1px solid #cbd5e1;
     border-radius: 10px;
+}
+
+QFrame#heroHeaderFrame QPushButton {
+    padding: 5px 10px;
 }
 
 QGroupBox {
@@ -1758,6 +1791,31 @@ QToolTip {
     border-radius: 6px;
     padding: 5px 8px;
     font-size: 11.5px;
+}
+
+QPushButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+QMenu {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 5px;
+}
+
+QMenu::item {
+    padding: 7px 14px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+QMenu::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
 }
 
 QSplitter::handle {
