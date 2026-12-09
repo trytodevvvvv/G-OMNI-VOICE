@@ -588,9 +588,35 @@ class VoiceCloneTabMixin:
         queue_layout.addWidget(self.tbl_queue, stretch=1)
 
         # Separate Bottom Control Frame (Prevent Overlap 100%)
+        q_opt_bar = QHBoxLayout()
+        q_opt_bar.setContentsMargins(2, 0, 2, 0)
+        q_opt_bar.setSpacing(8)
+        self.chk_queue_next_to_source = QCheckBox("📂 Lưu cạnh file gốc")
+        self.chk_queue_next_to_source.setChecked(True)
+        self.chk_queue_next_to_source.setToolTip(
+            "Bật (Khuyên dùng): Mỗi file kịch bản trong hàng chờ sẽ xuất audio ngay trong chính thư mục chứa file đó (tự tạo thư mục con theo tên file nếu Tách lẻ, chống ghi đè khi chạy nhiều project trùng tên).\n"
+            "Tắt: Xuất tập trung về ô 'Thư mục:' ở cột trái."
+        )
+        self.chk_queue_next_to_source.toggled.connect(lambda _: self.save_parent_workflows())
+        q_opt_bar.addWidget(self.chk_queue_next_to_source)
+        q_opt_bar.addStretch()
+
+        self.btn_open_queue_dir = QPushButton("📂 Mở Đích")
+        self.btn_open_queue_dir.setProperty("class", "btnSecondary")
+        self.btn_open_queue_dir.setToolTip("Mở thư mục chứa kết quả của kịch bản đang chọn (hoặc kịch bản vừa hoàn tất)")
+        self.btn_open_queue_dir.clicked.connect(
+            lambda: self._open_queue_item_folder(
+                self.script_queue,
+                self.tbl_queue,
+                self.txt_output_wav.text().strip() or self.default_output_dir,
+            )
+        )
+        q_opt_bar.addWidget(self.btn_open_queue_dir)
+        queue_layout.addLayout(q_opt_bar)
+
         q_ctrl_frame = QFrame()
         q_ctrl_bar = QHBoxLayout(q_ctrl_frame)
-        q_ctrl_bar.setContentsMargins(4, 4, 4, 4)
+        q_ctrl_bar.setContentsMargins(4, 2, 4, 4)
         q_ctrl_bar.setSpacing(10)
 
         self.lbl_queue_status = QLabel("Hàng chờ: 0 kịch bản")
@@ -928,9 +954,13 @@ class VoiceCloneTabMixin:
             stt_item.setTextAlignment(Qt.AlignCenter)
             self.tbl_queue.setItem(i, 0, stt_item)
 
-            # Filename
-            fn_item = QTableWidgetItem(item["filename"])
-            fn_item.setToolTip(item["file_path"])
+            # Filename (show parent folder when duplicate filenames exist in queue)
+            disp_name = self._format_queue_display_name(self.script_queue, item)
+            fn_item = QTableWidgetItem(disp_name)
+            fn_tip = f"Nguồn: {item['file_path']}"
+            if item.get("out_dir"):
+                fn_tip += f"\nĐích: {item['out_dir']}"
+            fn_item.setToolTip(fn_tip)
             self.tbl_queue.setItem(i, 1, fn_item)
 
             # Chars
@@ -1065,8 +1095,15 @@ class VoiceCloneTabMixin:
             else "name_turn"
         )
         out_folder = self.txt_output_wav.text().strip() or self.default_output_dir
-        base_name = os.path.splitext(item["filename"])[0]
-        split_out_dir = os.path.join(out_folder, base_name) if split_files else out_folder
+        next_to_source = (
+            self.chk_queue_next_to_source.isChecked()
+            if hasattr(self, "chk_queue_next_to_source")
+            else True
+        )
+        base_root, split_out_dir, _ = self._resolve_queue_output_paths(
+            item, out_folder, next_to_source, split_files
+        )
+        item["out_dir"] = split_out_dir
 
         self.queue_worker = SynthesisWorker(
             text,
@@ -1099,8 +1136,15 @@ class VoiceCloneTabMixin:
             self.log(f"❌ [Hàng Chờ] Lỗi kịch bản '{item['filename']}': {error}")
         else:
             out_folder = self.txt_output_wav.text().strip() or self.default_output_dir
-            base_name = os.path.splitext(item["filename"])[0]
-            out_file = os.path.join(out_folder, f"{base_name}.wav")
+            next_to_source = (
+                self.chk_queue_next_to_source.isChecked()
+                if hasattr(self, "chk_queue_next_to_source")
+                else True
+            )
+            split_files = self.chk_clone_split.isChecked() if hasattr(self, 'chk_clone_split') else False
+            base_root, worker_dir, out_file = self._resolve_queue_output_paths(
+                item, out_folder, next_to_source, split_files
+            )
             gen_files = getattr(self.queue_worker, "generated_files", []) if hasattr(self, "queue_worker") else []
             gen_records = getattr(self.queue_worker, "generated_records", []) if hasattr(self, "queue_worker") else []
             qa_warnings = getattr(self.queue_worker, "qa_warnings", []) if hasattr(self, "queue_worker") else []
@@ -1114,25 +1158,27 @@ class VoiceCloneTabMixin:
             elif total_qa_c and (hasattr(self, "chk_auto_qa") and self.chk_auto_qa.isChecked()):
                 self.log(f"🛡️ [Auto-QA · {item['filename']}] 100% ({total_qa_c}/{total_qa_c}) câu đã đạt kiểm duyệt sạch!")
             try:
-                os.makedirs(out_folder, exist_ok=True)
+                os.makedirs(base_root, exist_ok=True)
                 master_saved = ""
                 if len(waveform) > 0:
                     sf.write(out_file, waveform, sr)
                     item["out_file"] = out_file
+                    item["out_dir"] = worker_dir if gen_files else base_root
                     self.last_output_path = out_file
                     master_saved = out_file
                 elif gen_files:
                     item["out_file"] = gen_files[0]
+                    item["out_dir"] = os.path.dirname(gen_files[0])
                     self.last_output_path = gen_files[0]
                 if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
                     self._update_qa_review_from_worker(self.queue_worker, master_wav_path=master_saved)
                 item["status"] = "done"
                 if gen_files and len(waveform) > 0:
-                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ + '{os.path.basename(out_file)}'")
+                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ tại '{item['out_dir']}' + '{os.path.basename(out_file)}'")
                 elif gen_files:
-                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> Đã tách {len(gen_files)} file voice lẻ")
+                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ tại: {item['out_dir']}")
                 else:
-                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> '{os.path.basename(out_file)}'")
+                    self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> '{out_file}'")
             except Exception as e:
                 item["status"] = "error"
                 item["error_msg"] = f"Lỗi lưu file: {e}"

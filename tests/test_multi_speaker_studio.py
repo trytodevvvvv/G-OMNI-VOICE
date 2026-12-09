@@ -473,9 +473,9 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
                 sr = 24000
                 return [(np.zeros(int(0.1 * sr), dtype=np.float32), sr) for _ in items]
 
-        # Build a 36-line script across #1, #2, #3 (where #2 and #3 share the same voice name to test collision protection)
+        # Build a 70-line script across #1, #2, #3 (where #2 and #3 share the same voice name to test collision protection)
         lines = []
-        for i in range(36):
+        for i in range(70):
             spk = (i % 3) + 1
             lines.append(f"#{spk} Dialogue line number {i + 1}.")
         script_text = "\n".join(lines)
@@ -502,12 +502,12 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             worker.run()
 
             self.assertEqual(results_holder.get("err"), "")
-            # 36 lines with studio_batch_size=32 -> should make exactly 2 batch calls: [32, 4]
-            self.assertEqual(client.batch_calls, [32, 4])
-            # All 36 files should have unique filenames without overwriting even though #2 and #3 share 'nam-1-en'
+            # 70 lines with studio_batch_size=64 -> should make exactly 2 batch calls: [64, 6]
+            self.assertEqual(client.batch_calls, [64, 6])
+            # All 70 files should have unique filenames without overwriting even though #2 and #3 share 'nam-1-en'
             gen_files = results_holder.get("files", [])
-            self.assertEqual(len(gen_files), 36)
-            self.assertEqual(len(set(gen_files)), 36)
+            self.assertEqual(len(gen_files), 70)
+            self.assertEqual(len(set(gen_files)), 70)
             self.assertTrue(os.path.exists(results_holder.get("master", "")))
 
     def test_create_voice_dialog_layout_and_fast_workflow_init(self):
@@ -776,13 +776,20 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), mid_sil=260, and gomnivoice-vn-en-v7 handshake
-        from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), Adaptive Batch 64 + OOM Safeguard, and gomnivoice-vn-en-v8 handshake
+        from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v7")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v8")
+        self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("_release_cuda_vram", colab_src)
+        self.assertIn("_release_cuda_vram", kaggle_src)
+        self.assertIn("_pack_adaptive_gpu_batches", colab_src)
+        self.assertIn("_pack_adaptive_gpu_batches", kaggle_src)
+        self.assertIn("studio_batch_size = 64", colab_src)
+        self.assertIn("studio_batch_size = 64", kaggle_src)
         self.assertIn("demucs", colab_src)
         self.assertIn("demucs", kaggle_src)
         self.assertIn("_separate_vocals_from_music", colab_src)
@@ -1093,6 +1100,49 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         wf.chk_clone_merge.setChecked(True)
 
         win.close()
+
+    def test_v8_queue_next_to_source_output_and_duplicate_filename_display(self):
+        # Verify batch queue defaults to saving next to each source file (preventing overwrites across duplicate filenames)
+        wf = self.wf
+        self.assertTrue(wf.chk_queue_next_to_source.isChecked())
+        item_a = {"file_path": r"D:\PROJECTS\Ep01\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 100, "status": "pending"}
+        item_b = {"file_path": r"D:\PROJECTS\Ep02\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 200, "status": "pending"}
+        queue_list = [item_a, item_b]
+
+        # Duplicate filename display appends parent folder name cleanly
+        self.assertEqual(wf._format_queue_display_name(queue_list, item_a), "02-VOICE-OVER.txt · [Ep01]")
+        self.assertEqual(wf._format_queue_display_name(queue_list, item_b), "02-VOICE-OVER.txt · [Ep02]")
+
+        # With next_to_source=True, each episode saves into its own folder (both Master & Split)
+        root_a, dir_a_split, wav_a = wf._resolve_queue_output_paths(item_a, r"D:\FALLBACK", True, True)
+        root_b, dir_b_master, wav_b = wf._resolve_queue_output_paths(item_b, r"D:\FALLBACK", True, False)
+        self.assertEqual(root_a, r"D:\PROJECTS\Ep01")
+        self.assertEqual(dir_a_split, r"D:\PROJECTS\Ep01\02-VOICE-OVER")
+        self.assertEqual(wav_a, r"D:\PROJECTS\Ep01\02-VOICE-OVER.wav")
+        self.assertEqual(root_b, r"D:\PROJECTS\Ep02")
+        self.assertEqual(dir_b_master, r"D:\PROJECTS\Ep02")
+        self.assertEqual(wav_b, r"D:\PROJECTS\Ep02\02-VOICE-OVER.wav")
+
+        # With next_to_source=False, falls back to the configured common output folder
+        root_fb, dir_fb, wav_fb = wf._resolve_queue_output_paths(item_a, r"D:\FALLBACK", False, True)
+        self.assertEqual(root_fb, r"D:\FALLBACK")
+        self.assertEqual(dir_fb, r"D:\FALLBACK\02-VOICE-OVER")
+        self.assertEqual(wav_fb, r"D:\FALLBACK\02-VOICE-OVER.wav")
+
+        # Ensure SRT and Multi-speaker tabs also expose the source-adjacent toggle and default True
+        wf.ensure_tab_built(1)
+        wf.ensure_tab_built(2)
+        self.assertTrue(wf.chk_srt_queue_next_to_source.isChecked())
+        self.assertTrue(wf.chk_multi_queue_next_to_source.isChecked())
+
+        # Persistence roundtrip preserves toggle state
+        wf.chk_queue_next_to_source.setChecked(False)
+        saved = wf.to_dict()
+        self.assertFalse(saved["clone_queue_next_to_source"])
+        wf2 = WorkflowWidget(workflow_id=99, workflow_name="Queue Persist")
+        wf2.from_dict(saved)
+        self.assertFalse(wf2.chk_queue_next_to_source.isChecked())
+        wf.chk_queue_next_to_source.setChecked(True)
 
 
 if __name__ == "__main__":

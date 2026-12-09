@@ -502,9 +502,35 @@ class PodcastTabMixin:
         multi_queue_layout.addWidget(self.tbl_multi_queue, stretch=1)
 
         # Separate Bottom Control Frame (Prevent Overlap 100%)
+        multi_opt_bar = QHBoxLayout()
+        multi_opt_bar.setContentsMargins(2, 0, 2, 0)
+        multi_opt_bar.setSpacing(8)
+        self.chk_multi_queue_next_to_source = QCheckBox("📂 Lưu cạnh file gốc")
+        self.chk_multi_queue_next_to_source.setChecked(True)
+        self.chk_multi_queue_next_to_source.setToolTip(
+            "Bật (Khuyên dùng): Xuất audio ngay trong thư mục chứa file kịch bản hội thoại gốc.\n"
+            "Tắt: Xuất tập trung về ô 'Thư mục xuất:' bên trái."
+        )
+        self.chk_multi_queue_next_to_source.toggled.connect(lambda _: self.save_parent_workflows())
+        multi_opt_bar.addWidget(self.chk_multi_queue_next_to_source)
+        multi_opt_bar.addStretch()
+
+        self.btn_open_multi_queue_dir = QPushButton("📂 Mở Đích")
+        self.btn_open_multi_queue_dir.setProperty("class", "btnSecondary")
+        self.btn_open_multi_queue_dir.setToolTip("Mở thư mục kết quả của kịch bản đang chọn (hoặc vừa hoàn tất)")
+        self.btn_open_multi_queue_dir.clicked.connect(
+            lambda: self._open_queue_item_folder(
+                self.multi_queue,
+                self.tbl_multi_queue,
+                self.txt_multi_output_wav.text().strip() or self.default_output_dir,
+            )
+        )
+        multi_opt_bar.addWidget(self.btn_open_multi_queue_dir)
+        multi_queue_layout.addLayout(multi_opt_bar)
+
         multi_ctrl_frame = QFrame()
         multi_ctrl_bar = QHBoxLayout(multi_ctrl_frame)
-        multi_ctrl_bar.setContentsMargins(4, 4, 4, 4)
+        multi_ctrl_bar.setContentsMargins(4, 2, 4, 4)
         multi_ctrl_bar.setSpacing(10)
 
         self.lbl_multi_queue_status = QLabel("Hàng chờ: 0 kịch bản")
@@ -862,8 +888,12 @@ class PodcastTabMixin:
             self.tbl_multi_queue.setItem(i, 0, stt_item)
 
             # Filename
-            fn_item = QTableWidgetItem(item["filename"])
-            fn_item.setToolTip(item["file_path"])
+            disp_name = self._format_queue_display_name(self.multi_queue, item)
+            fn_item = QTableWidgetItem(disp_name)
+            fn_tip = f"Nguồn: {item['file_path']}"
+            if item.get("out_dir"):
+                fn_tip += f"\nĐích: {item['out_dir']}"
+            fn_item.setToolTip(fn_tip)
             self.tbl_multi_queue.setItem(i, 1, fn_item)
 
             # Chars
@@ -1014,8 +1044,15 @@ class PodcastTabMixin:
             else "name_turn"
         )
         out_folder = self.txt_multi_output_wav.text().strip() or self.default_output_dir
-        base_name = os.path.splitext(item["filename"])[0]
-        split_out_dir = os.path.join(out_folder, base_name) if split_files else out_folder
+        next_to_source = (
+            self.chk_multi_queue_next_to_source.isChecked()
+            if hasattr(self, "chk_multi_queue_next_to_source")
+            else True
+        )
+        base_root, split_out_dir, _ = self._resolve_queue_output_paths(
+            item, out_folder, next_to_source, split_files
+        )
+        item["out_dir"] = split_out_dir
 
         self.multi_queue_worker = MultiSpeakerSynthesisWorker(
             text=text,
@@ -1050,25 +1087,34 @@ class PodcastTabMixin:
             self.log(f"❌ [Hàng Chờ Podcast] Lỗi kịch bản '{item['filename']}': {error}")
         else:
             out_folder = self.txt_multi_output_wav.text().strip() or self.default_output_dir
-            base_name = os.path.splitext(item["filename"])[0]
-            out_file = os.path.join(out_folder, f"{base_name}.wav")
+            next_to_source = (
+                self.chk_multi_queue_next_to_source.isChecked()
+                if hasattr(self, "chk_multi_queue_next_to_source")
+                else True
+            )
+            split_files = self.chk_multi_split.isChecked() if hasattr(self, 'chk_multi_split') else False
+            base_root, worker_dir, out_file = self._resolve_queue_output_paths(
+                item, out_folder, next_to_source, split_files
+            )
             gen_files = getattr(self.multi_queue_worker, "generated_files", []) if hasattr(self, "multi_queue_worker") else []
             try:
-                os.makedirs(out_folder, exist_ok=True)
+                os.makedirs(base_root, exist_ok=True)
                 if len(waveform) > 0:
                     sf.write(out_file, waveform, sr)
                     item["out_file"] = out_file
+                    item["out_dir"] = worker_dir if gen_files else base_root
                     self.last_output_path = out_file
                 elif gen_files:
                     item["out_file"] = gen_files[0]
+                    item["out_dir"] = os.path.dirname(gen_files[0])
                     self.last_output_path = gen_files[0]
                 item["status"] = "done"
                 if gen_files and len(waveform) > 0:
-                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ + '{os.path.basename(out_file)}'")
+                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ tại '{item['out_dir']}' + '{os.path.basename(out_file)}'")
                 elif gen_files:
-                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> Đã tách {len(gen_files)} file voice lẻ")
+                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ tại: {item['out_dir']}")
                 else:
-                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> '{os.path.basename(out_file)}'")
+                    self.log(f"✅ [Hàng Chờ Podcast] Hoàn tất ({self.multi_queue_current_index + 1}/{len(self.multi_queue)}): '{item['filename']}' -> '{out_file}'")
             except Exception as e:
                 item["status"] = "error"
                 item["error_msg"] = f"Lỗi lưu file: {e}"

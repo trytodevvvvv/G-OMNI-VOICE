@@ -645,7 +645,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v7"
+SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v8"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1552,6 +1552,55 @@ def _smart_chunk_language(text: str, requested_lang: Optional[str]) -> Optional[
     return "Vietnamese"
 
 
+def _release_cuda_vram():
+    """Giải phóng triệt để tensor rác & bộ nhớ phân mảnh sau lỗi OOM hoặc sau mỗi batch lớn."""
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+def _pack_adaptive_gpu_batches(items_list: list, text_getter, max_batch: int = 64, dev_idx: int = 0) -> list:
+    """
+    Giữ trần Batch 64 nhưng tự động đóng gói theo ngân sách token/VRAM thực tế của GPU:
+    - GPU lớn (>= 20GB): chạy thẳng 64 câu/lô.
+    - Kaggle Tesla T4 (15GB): câu ngắn chạy trọn 64 câu/lô/GPU; câu dài tự gom bucket sát độ dài
+      để triệt tiêu Padding Waste, vừa nhanh hơn vừa chống chạm trần VRAM.
+    """
+    if not items_list:
+        return []
+    sorted_items = sorted(items_list, key=lambda x: len(text_getter(x)))
+    total_vram_gb, free_vram_gb = 15.0, 10.0
+    if torch.cuda.is_available():
+        try:
+            f_b, t_b = torch.cuda.mem_get_info(dev_idx)
+            total_vram_gb = t_b / (1024 ** 3)
+            free_vram_gb = f_b / (1024 ** 3)
+        except Exception:
+            pass
+    if total_vram_gb >= 20.0:
+        return [sorted_items[i : i + max_batch] for i in range(0, len(sorted_items), max_batch)]
+    char_budget = 6400 if free_vram_gb >= 9.2 else (4400 if free_vram_gb >= 6.5 else 2600)
+    batches, cur, cur_max = [], [], 0
+    for it in sorted_items:
+        t_len = max(32, len(text_getter(it)))
+        next_max = max(cur_max, t_len)
+        if cur and (len(cur) >= max_batch or (len(cur) + 1) * next_max > char_budget):
+            batches.append(cur)
+            cur = [it]
+            cur_max = t_len
+        else:
+            cur.append(it)
+            cur_max = next_max
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
     prompt = None
     if req.voice_clone_prompt_base64:
@@ -1586,20 +1635,24 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
 
     with torch.inference_mode():
         def _generate_batch_safe(sub_batch):
-            """Bảo vệ VRAM: Tự động dọn dẹp cache và chia nhỏ batch đệ quy nếu GPU gặp OOM."""
+            """Bảo vệ VRAM: Thoát khỏi except trước khi đệ quy để hủy sạch traceback giữ tensor OOM."""
+            oom_hit = False
             try:
                 batch_kw = dict(kwargs)
                 batch_kw["language"] = [_smart_chunk_language(t, resolved_lang) for t in sub_batch]
                 return model.generate(text=sub_batch, **batch_kw)
             except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
                 if "out of memory" in str(err).lower() and len(sub_batch) > 1:
-                    print(f"⚠️ [VRAM Safeguard] OOM với batch={len(sub_batch)}. Đang dọn dẹp cache và chia nhỏ batch để tiếp tục...")
-                    torch.cuda.empty_cache()
-                    mid = len(sub_batch) // 2
-                    part1 = _generate_batch_safe(sub_batch[:mid])
-                    part2 = _generate_batch_safe(sub_batch[mid:])
-                    return part1 + part2
-                raise
+                    oom_hit = True
+                else:
+                    raise
+            if oom_hit:
+                print(f"⚠️ [VRAM Safeguard] OOM với batch={len(sub_batch)}. Đang giải phóng VRAM và chia nhỏ batch...")
+                _release_cuda_vram()
+                mid = len(sub_batch) // 2
+                part1 = _generate_batch_safe(sub_batch[:mid])
+                part2 = _generate_batch_safe(sub_batch[mid:])
+                return part1 + part2
 
         def _generate_text_block(block_text: str) -> np.ndarray:
             if not block_text.strip():
@@ -1625,19 +1678,21 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                 chunks = [c.strip() for c in chunks if c.strip()]
                 if not chunks:
                     chunks = [block_text]
-                batch_size = 16
-                if len(MODELS) >= 2 and len(chunks) >= 2:
-                    eff_step = max(1, (len(chunks) + 1) // 2) if len(chunks) <= batch_size else batch_size
-                    chunk_batches = [chunks[i : i + eff_step] for i in range(0, len(chunks), eff_step)]
+                batch_size = 64  # Adaptive Batch 64 mỗi GPU cho chế độ Ghép 1 file tổng (Master)
+                indexed_pairs = list(enumerate(chunks))
+                if len(MODELS) >= 2 and len(indexed_pairs) >= 2:
+                    gpu_batches = _pack_adaptive_gpu_batches(indexed_pairs, lambda p: p[1], max_batch=batch_size, dev_idx=0)
 
-                    def _run_chunk_batch_on_gpu(b_idx_and_batch):
-                        b_idx, c_batch = b_idx_and_batch
+                    def _run_chunk_batch_on_gpu(b_idx_and_pairs):
+                        b_idx, c_pairs = b_idx_and_pairs
+                        c_batch = [txt for _oi, txt in c_pairs]
                         gpu_id = b_idx % len(MODELS)
                         m_worker = MODELS[gpu_id]
                         w_kwargs = kwargs.copy()
                         w_kwargs["voice_clone_prompt"] = _clone_prompt_to_device(prompt, m_worker.device)
 
                         def _gen_on_worker(sub_b):
+                            oom_hit = False
                             try:
                                 sub_kw = dict(w_kwargs)
                                 sub_kw["language"] = [_smart_chunk_language(t, resolved_lang) for t in sub_b]
@@ -1645,40 +1700,47 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
                                     return m_worker.generate(text=sub_b, **sub_kw)
                             except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
                                 if "out of memory" in str(err).lower() and len(sub_b) > 1:
-                                    torch.cuda.empty_cache()
-                                    mid = len(sub_b) // 2
-                                    return _gen_on_worker(sub_b[:mid]) + _gen_on_worker(sub_b[mid:])
-                                raise
+                                    oom_hit = True
+                                else:
+                                    raise
+                            if oom_hit:
+                                _release_cuda_vram()
+                                mid = len(sub_b) // 2
+                                return _gen_on_worker(sub_b[:mid]) + _gen_on_worker(sub_b[mid:])
 
                         with GPU_LOCKS[gpu_id]:
                             b_auds = _gen_on_worker(c_batch)
-                            cleaned_list = []
-                            for c_t, a in zip(c_batch, b_auds):
+                            cleaned_pairs = []
+                            for (orig_i, c_t), a in zip(c_pairs, b_auds):
                                 if a.ndim == 1:
                                     a = a[np.newaxis, :]
                                 a = _smooth_mid_phrase_glitches(a, m_worker.sampling_rate, c_t)
                                 a = _clean_lead_in_audio(a, m_worker.sampling_rate, pre_buffer_s=0.070, fade_in_s=0.008)
                                 a = _clean_trailing_audio(a, m_worker.sampling_rate, post_buffer_s=0.115, fade_out_s=0.015)
-                                cleaned_list.append(a)
-                            return cleaned_list
+                                cleaned_pairs.append((orig_i, a))
+                            return cleaned_pairs
 
                     with ThreadPoolExecutor(max_workers=len(MODELS)) as pool:
-                        batch_results = list(pool.map(_run_chunk_batch_on_gpu, enumerate(chunk_batches)))
-                    audio_chunks = [a for sublist in batch_results for a in sublist]
+                        batch_results = list(pool.map(_run_chunk_batch_on_gpu, enumerate(gpu_batches)))
+                    audio_chunks = [None] * len(chunks)
+                    for sublist in batch_results:
+                        for orig_i, a in sublist:
+                            audio_chunks[orig_i] = a
                 else:
-                    audio_chunks = []
-                    for b_idx, i in enumerate(range(0, len(chunks), batch_size)):
-                        chunk_batch = chunks[i : i + batch_size]
+                    gpu_batches = _pack_adaptive_gpu_batches(indexed_pairs, lambda p: p[1], max_batch=batch_size, dev_idx=0)
+                    audio_chunks = [None] * len(chunks)
+                    for sub_pairs in gpu_batches:
+                        chunk_batch = [txt for _oi, txt in sub_pairs]
                         with GPU_LOCKS[0]:
                             batch_audios = _generate_batch_safe(chunk_batch)
-                        for c_t, a in zip(chunk_batch, batch_audios):
+                        for (orig_i, c_t), a in zip(sub_pairs, batch_audios):
                             if a.ndim == 1:
                                 a = a[np.newaxis, :]
                             a = _smooth_mid_phrase_glitches(a, model.sampling_rate, c_t)
                             a = _clean_lead_in_audio(a, model.sampling_rate, pre_buffer_s=0.070, fade_in_s=0.008)
                             a = _clean_trailing_audio(a, model.sampling_rate, post_buffer_s=0.115, fade_out_s=0.015)
-                            audio_chunks.append(a)
-                        if (b_idx + 1) % 4 == 0:
+                            audio_chunks[orig_i] = a
+                        if len(gpu_batches) > 1:
                             torch.cuda.empty_cache()
                 if len(audio_chunks) == 1:
                     return audio_chunks[0]
@@ -1826,13 +1888,14 @@ def _execute_srt_batch(req: SrtBatchRequest):
     )
 
     blocks = req.blocks
-    batch_size = 16  # Tối ưu song song 16 block phụ đề cùng lúc trên Tesla T4 (chống OOM VRAM)
+    batch_size = 64  # Adaptive Batch 64 block phụ đề mỗi GPU (tự chia đôi nếu OOM VRAM)
     total_blocks = len(blocks)
     total_batches = (total_blocks + batch_size - 1) // batch_size
     results = []
 
     def _generate_srt_safe(sub_blocks, base_kwargs):
-        """Bảo vệ VRAM: Tự động dọn dẹp cache và chia nhỏ batch SRT đệ quy nếu GPU gặp OOM."""
+        """Bảo vệ VRAM: Thoát khỏi except trước khi đệ quy để hủy sạch tensor OOM SRT."""
+        oom_hit = False
         try:
             sub_kwargs = dict(base_kwargs)
             sub_kwargs["text"] = [b.text for b in sub_blocks]
@@ -1841,11 +1904,14 @@ def _execute_srt_batch(req: SrtBatchRequest):
             return model.generate(**sub_kwargs)
         except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
             if "out of memory" in str(err).lower() and len(sub_blocks) > 1:
-                print(f"⚠️ [VRAM Safeguard SRT] OOM với batch={len(sub_blocks)}. Đang dọn dẹp cache và chia nhỏ batch...")
-                torch.cuda.empty_cache()
-                mid = len(sub_blocks) // 2
-                return _generate_srt_safe(sub_blocks[:mid], base_kwargs) + _generate_srt_safe(sub_blocks[mid:], base_kwargs)
-            raise
+                oom_hit = True
+            else:
+                raise
+        if oom_hit:
+            print(f"⚠️ [VRAM Safeguard SRT] OOM với batch={len(sub_blocks)}. Đang giải phóng VRAM và chia nhỏ batch...")
+            _release_cuda_vram()
+            mid = len(sub_blocks) // 2
+            return _generate_srt_safe(sub_blocks[:mid], base_kwargs) + _generate_srt_safe(sub_blocks[mid:], base_kwargs)
 
     fast_transfer = getattr(req, "fast_transfer", True)
     audio_format = "MP3" if fast_transfer else "FLAC"
@@ -1869,6 +1935,7 @@ def _execute_srt_batch(req: SrtBatchRequest):
                 w_kwargs["instruct"] = clean_inst
 
             def _gen_srt_worker(w_blocks):
+                oom_hit = False
                 try:
                     call_kw = dict(w_kwargs)
                     call_kw["text"] = [b.text for b in w_blocks]
@@ -1878,10 +1945,13 @@ def _execute_srt_batch(req: SrtBatchRequest):
                         return m_worker.generate(**call_kw)
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
                     if "out of memory" in str(err).lower() and len(w_blocks) > 1:
-                        torch.cuda.empty_cache()
-                        mid = len(w_blocks) // 2
-                        return _gen_srt_worker(w_blocks[:mid]) + _gen_srt_worker(w_blocks[mid:])
-                    raise
+                        oom_hit = True
+                    else:
+                        raise
+                if oom_hit:
+                    _release_cuda_vram()
+                    mid = len(w_blocks) // 2
+                    return _gen_srt_worker(w_blocks[:mid]) + _gen_srt_worker(w_blocks[mid:])
 
             with GPU_LOCKS[gpu_id]:
                 aud_list = _gen_srt_worker(sub_blocks)
@@ -1941,7 +2011,7 @@ _STUDIO_VOICE_CACHE = {}
 
 def _execute_studio_batch(req: StudioBatchRequest):
     """
-    Xử lý song song chuyên biệt cho chế độ Tách lẻ từng câu & Multi-speaker Studio với studio_batch_size = 32.
+    Xử lý song song chuyên biệt cho chế độ Tách lẻ từng câu, Master & Multi-speaker Studio với studio_batch_size = 64.
     """
     prompts_map = {}
     if req.voices_base64:
@@ -1970,7 +2040,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
     )
 
     items = req.items
-    studio_batch_size = 32  # Riêng chế độ Tách lẻ từng câu / Studio chạy song song 32 câu trên mỗi GPU
+    studio_batch_size = 64  # Adaptive Batch 64 câu song song trên mỗi GPU (Kaggle 2x T4 lên tới 128)
     total_items = len(items)
     results = [None] * total_items
     fast_transfer = getattr(req, "fast_transfer", True)
@@ -2056,7 +2126,8 @@ def _execute_studio_batch(req: StudioBatchRequest):
         return np.concatenate(parts, axis=-1)
 
     def _generate_studio_safe(sub_units, m_worker=model, cfg_override=None):
-        """Bảo vệ VRAM: Tự động dọn dẹp cache và chia nhỏ batch Studio (32 -> 16 -> 8) đệ quy nếu GPU gặp OOM."""
+        """Bảo vệ VRAM: Thoát khỏi except trước khi đệ quy để hủy sạch tensor OOM (64 -> 32 -> 16)."""
+        oom_hit = False
         try:
             texts = [u["text"] for u in sub_units]
             prompts = [_clone_prompt_to_device(prompts_map.get(u["voice_key"]), m_worker.device) for u in sub_units]
@@ -2075,11 +2146,14 @@ def _execute_studio_batch(req: StudioBatchRequest):
             return m_worker.generate(**call_kwargs)
         except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
             if "out of memory" in str(err).lower() and len(sub_units) > 1:
-                print(f"⚠️ [VRAM Safeguard Studio] OOM với batch={len(sub_units)}. Đang dọn dẹp cache và chia nhỏ batch...")
-                torch.cuda.empty_cache()
-                mid = len(sub_units) // 2
-                return _generate_studio_safe(sub_units[:mid], m_worker, cfg_override) + _generate_studio_safe(sub_units[mid:], m_worker, cfg_override)
-            raise
+                oom_hit = True
+            else:
+                raise
+        if oom_hit:
+            print(f"⚠️ [VRAM Safeguard Studio] OOM với batch={len(sub_units)}. Đang giải phóng VRAM và chia nhỏ batch...")
+            _release_cuda_vram()
+            mid = len(sub_units) // 2
+            return _generate_studio_safe(sub_units[:mid], m_worker, cfg_override) + _generate_studio_safe(sub_units[mid:], m_worker, cfg_override)
 
     with torch.inference_mode():
         flat_units = []
@@ -2124,13 +2198,9 @@ def _execute_studio_batch(req: StudioBatchRequest):
             max_waves = max(len(chs) for chs in item_subtexts.values())
 
             for wave_i in range(max_waves):
-                wave_units = sorted(
-                    [u for u in flat_units if u["sub_idx"] == wave_i],
-                    key=lambda u: len(u["text"]),
-                )
+                wave_units = [u for u in flat_units if u["sub_idx"] == wave_i]
                 if len(MODELS) >= 2 and len(wave_units) >= 2:
-                    eff_step = max(1, (len(wave_units) + 1) // 2) if len(wave_units) <= studio_batch_size else studio_batch_size
-                    unit_slices = [wave_units[i : i + eff_step] for i in range(0, len(wave_units), eff_step)]
+                    unit_slices = _pack_adaptive_gpu_batches(wave_units, lambda u: u["text"], max_batch=studio_batch_size, dev_idx=0)
 
                     def _run_unit_slice_on_gpu(s_idx_and_units):
                         s_idx, sub_units = s_idx_and_units
@@ -2146,13 +2216,13 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         for u_info, raw_aud in pair_list:
                             item_chunk_audios[u_info["orig_idx"]][u_info["sub_idx"]] = raw_aud
                 else:
-                    for b_start in range(0, len(wave_units), studio_batch_size):
-                        sub_units = wave_units[b_start : b_start + studio_batch_size]
+                    wave_batches = _pack_adaptive_gpu_batches(wave_units, lambda u: u["text"], max_batch=studio_batch_size, dev_idx=0)
+                    for sub_units in wave_batches:
                         with GPU_LOCKS[0]:
                             audio_list = _generate_studio_safe(sub_units, MODELS[0])
                         for u_info, raw_aud in zip(sub_units, audio_list):
                             item_chunk_audios[u_info["orig_idx"]][u_info["sub_idx"]] = raw_aud
-                if (wave_i + 1) % 3 == 0:
+                if (wave_i + 1) % 2 == 0:
                     torch.cuda.empty_cache()
 
             # Auto-QA 2 Lớp (Silence Glitch Gate + Whisper ASR Verifier) & Tự Đọc Lại Câu Lỗi (tối đa 3 lượt, giữ nguyên tốc độ tự nhiên)
@@ -2207,9 +2277,16 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         retry_units.append(u_copy)
 
                     next_failed = []
-                    for b_s in range(0, len(retry_units), studio_batch_size):
-                        sub_r = retry_units[b_s : b_s + studio_batch_size]
-                        sub_meta = failed_queue[b_s : b_s + studio_batch_size]
+                    for sub_meta in _pack_adaptive_gpu_batches(failed_queue, lambda m: m[0]["text"], max_batch=studio_batch_size, dev_idx=0):
+                        sub_r = [m[0] for m in sub_meta]
+                        for m_i, m_item in enumerate(sub_meta):
+                            u_copy = dict(m_item[0])
+                            u_copy["speed"] = _qa_retry_speed_for_reasons(
+                                float(m_item[0].get("speed") or 1.0),
+                                m_item[1].get("reasons", []),
+                                retry_round,
+                            )
+                            sub_r[m_i] = u_copy
                         with GPU_LOCKS[0]:
                             retried_auds = _generate_studio_safe(sub_r, MODELS[0], cfg_override=retry_cfg)
                         retried_asrs = _qa_transcribe_batch(

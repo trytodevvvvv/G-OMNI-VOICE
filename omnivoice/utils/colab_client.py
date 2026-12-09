@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.09-gomnivoice-vn-en-v7"
+EXPECTED_SERVER_VERSION = "2026.12.09-gomnivoice-vn-en-v8"
 _NON_VERBAL_MTIME = 0.0
 
 
@@ -1148,8 +1148,8 @@ KAGGLE_RUN_SCRIPT = load_kaggle_run_script(include_token=False)
 
 def get_colab_batch_size() -> int:
     """
-    Tự động phân tích giá trị studio_batch_size (dành riêng cho chế độ Tách lẻ từng câu / Studio, mặc định 32)
-    được cấu hình trong mã nguồn Colab, tách biệt với batch_size = 16 của chế độ Gộp 1 file dài.
+    Tự động phân tích giá trị studio_batch_size (mặc định 64 cho chế độ Tách lẻ từng câu, Master & Studio)
+    được cấu hình trong mã nguồn Colab/Kaggle GPU Server.
     """
     try:
         script = load_colab_run_script() or COLAB_RUN_SCRIPT
@@ -1161,5 +1161,5 @@ def get_colab_batch_size() -> int:
             return int(m.group(1))
     except Exception:
         pass
-    return 32
+    return 64
 

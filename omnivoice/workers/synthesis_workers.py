@@ -418,7 +418,7 @@ class SrtSynthesisWorker(QThread):
             final_audio = np.zeros(total_samples, dtype=np.float32) if self.merge_master else None
 
             total_blocks = len(blocks)
-            batch_size = 16  # Cố định mức 16 song song tối ưu trên Tensor Cores Tesla T4
+            batch_size = get_colab_batch_size()  # Đồng bộ Batch 64 (Adaptive VRAM + OOM safeguard trên GPU Server)
             total_batches = (total_blocks + batch_size - 1) // batch_size
 
             for batch_idx in range(total_batches):

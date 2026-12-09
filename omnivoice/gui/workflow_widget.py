@@ -731,6 +731,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                     self.cb_srt_naming.setCurrentIndex(int(data["srt_naming"]))
                 except Exception:
                     pass
+            if "srt_queue_next_to_source" in data and hasattr(self, "chk_srt_queue_next_to_source"):
+                self.chk_srt_queue_next_to_source.setChecked(bool(data["srt_queue_next_to_source"]))
         elif index == 2:
             if "speaker_1_voice" in data and data["speaker_1_voice"]:
                 idx1 = self.cb_multi_speaker_1.findText(str(data["speaker_1_voice"]).strip())
@@ -764,6 +766,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                     self.cb_multi_naming.setCurrentIndex(int(data["multi_naming"]))
                 except Exception:
                     pass
+            if "multi_queue_next_to_source" in data and hasattr(self, "chk_multi_queue_next_to_source"):
+                self.chk_multi_queue_next_to_source.setChecked(bool(data["multi_queue_next_to_source"]))
         elif index == 3:
             self.txt_studio_script.clear()
             if "studio_roster" in data and isinstance(data["studio_roster"], list) and data["studio_roster"]:
@@ -1165,6 +1169,52 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         self.lbl_overall_val.setText(f"{percent}%")
         self.status_updated.emit(self.workflow_id, "running", f"{percent}%")
 
+    def _resolve_queue_output_paths(
+        self,
+        item: dict,
+        fallback_dir: str,
+        next_to_source: bool,
+        split_files: bool,
+    ):
+        """Tính thư mục xuất & đường dẫn file Master cho từng kịch bản trong Hàng Chờ."""
+        src_path = str(item.get("file_path", "") or "").strip()
+        src_dir = os.path.dirname(src_path) if src_path else ""
+        base_root = src_dir if (next_to_source and src_dir) else (fallback_dir or self.default_output_dir)
+        base_name = os.path.splitext(item.get("filename", "") or "output")[0]
+        out_file = os.path.join(base_root, f"{base_name}.wav")
+        worker_dir = os.path.join(base_root, base_name) if split_files else base_root
+        return base_root, worker_dir, out_file
+
+    def _format_queue_display_name(self, queue_items: list, item: dict) -> str:
+        """Hiển thị tên file; nếu có nhiều file trùng tên từ nhiều thư mục, kèm tên thư mục cha."""
+        fname = str(item.get("filename", "") or "")
+        if sum(1 for it in queue_items if it.get("filename") == fname) > 1:
+            parent_name = os.path.basename(os.path.dirname(str(item.get("file_path", "") or "")))
+            if parent_name:
+                return f"{fname} · [{parent_name}]"
+        return fname
+
+    def _open_queue_item_folder(self, queue_items: list, table_widget, fallback_dir: str):
+        """Mở Explorer đúng thư mục kết quả của dòng đang chọn hoặc dòng hoàn tất gần nhất."""
+        target_dir = ""
+        if table_widget is not None:
+            rows = sorted(set(idx.row() for idx in table_widget.selectedIndexes()))
+            if rows and 0 <= rows[0] < len(queue_items):
+                sel = queue_items[rows[0]]
+                target_dir = sel.get("out_dir") or (
+                    os.path.dirname(sel["out_file"]) if sel.get("out_file") else ""
+                ) or (os.path.dirname(sel["file_path"]) if sel.get("file_path") else "")
+        if not target_dir:
+            for it in reversed(queue_items):
+                if it.get("out_dir") or it.get("out_file"):
+                    target_dir = it.get("out_dir") or os.path.dirname(it["out_file"])
+                    break
+        if not target_dir and queue_items:
+            target_dir = os.path.dirname(str(queue_items[0].get("file_path", "") or ""))
+        target_dir = target_dir or fallback_dir or self.default_output_dir
+        os.makedirs(target_dir, exist_ok=True)
+        os.startfile(target_dir)
+
     def _reset_qa_review_state(self):
         """Xóa trạng thái QA của kịch bản cũ ngay khi bắt đầu gen kịch bản mới."""
         self._last_generated_records = []
@@ -1394,6 +1444,21 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             "pos_temp": round(self.slider_pos_temp.value() / 10.0, 2) if hasattr(self, "slider_pos_temp") else 1.5,
             "class_temp": round(self.slider_class_temp.value() / 100.0, 2) if hasattr(self, "slider_class_temp") else 0.0,
             "auto_qa": self.chk_auto_qa.isChecked() if hasattr(self, "chk_auto_qa") else True,
+            "clone_queue_next_to_source": (
+                self.chk_queue_next_to_source.isChecked()
+                if hasattr(self, "chk_queue_next_to_source")
+                else True
+            ),
+            "srt_queue_next_to_source": (
+                self.chk_srt_queue_next_to_source.isChecked()
+                if hasattr(self, "chk_srt_queue_next_to_source")
+                else bool(pending.get("srt_queue_next_to_source", True))
+            ),
+            "multi_queue_next_to_source": (
+                self.chk_multi_queue_next_to_source.isChecked()
+                if hasattr(self, "chk_multi_queue_next_to_source")
+                else bool(pending.get("multi_queue_next_to_source", True))
+            ),
             "script_queue": [],
             "srt_queue": [],
             "multi_queue": [],
@@ -1440,6 +1505,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                 self.cb_clone_naming.setCurrentIndex(int(data["clone_naming"]))
             except Exception:
                 pass
+        if "clone_queue_next_to_source" in data and hasattr(self, "chk_queue_next_to_source"):
+            self.chk_queue_next_to_source.setChecked(bool(data["clone_queue_next_to_source"]))
 
         if "output_dir" in data and data["output_dir"]:
             self.txt_output_wav.setText(data["output_dir"])
