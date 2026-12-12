@@ -1031,6 +1031,8 @@ class VoiceCloneTabMixin:
             else:
                 return
 
+        if hasattr(self, "_reset_qa_review_state"):
+            self._reset_qa_review_state()
         self.is_queue_running = True
         self.set_controls_enabled(False)
         self.btn_stop_queue.setEnabled(True)
@@ -1073,8 +1075,6 @@ class VoiceCloneTabMixin:
 
         kwargs = self._build_clone_synthesis_kwargs(voices_dir, voice_name)
 
-        if hasattr(self, "_reset_qa_review_state"):
-            self._reset_qa_review_state()
         self.lbl_overall.setText(f"Queue [{next_idx + 1}/{len(self.script_queue)}]: {item['filename']}...")
         self.progress_overall.setValue(5)
         self.status_updated.emit(self.workflow_id, "running", f"Queue {next_idx + 1}/{len(self.script_queue)}")
@@ -1171,7 +1171,13 @@ class VoiceCloneTabMixin:
                     item["out_dir"] = os.path.dirname(gen_files[0])
                     self.last_output_path = gen_files[0]
                 if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
-                    self._update_qa_review_from_worker(self.queue_worker, master_wav_path=master_saved)
+                    src_lbl = self._format_queue_display_name(self.script_queue, item)
+                    self._update_qa_review_from_worker(
+                        self.queue_worker,
+                        master_wav_path=master_saved,
+                        append=True,
+                        source_label=src_lbl,
+                    )
                 item["status"] = "done"
                 if gen_files and len(waveform) > 0:
                     self.log(f"✅ [Hàng Chờ] Hoàn tất ({self.queue_current_index + 1}/{len(self.script_queue)}): '{item['filename']}' -> {len(gen_files)} file lẻ tại '{item['out_dir']}' + '{os.path.basename(out_file)}'")

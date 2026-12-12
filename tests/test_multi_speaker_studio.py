@@ -776,14 +776,24 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), Adaptive Batch 64 + OOM Safeguard, and gomnivoice-vn-en-v8 handshake
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), Adaptive Batch 64 + OOM Safeguard, Fast ASR Dataset + v9 QA Tuning
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v8")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v9")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("_AsrMemDataset", colab_src)
+        self.assertIn("_AsrMemDataset", kaggle_src)
+        self.assertIn("for cap in (64, 32, 16, 8):", colab_src)
+        self.assertIn("for cap in (64, 32, 16, 8):", kaggle_src)
+        self.assertIn("[Auto-QA Whisper] OOM", colab_src)
+        self.assertIn("[Auto-QA Whisper] OOM", kaggle_src)
+        self.assertIn("char_budget = 9600", colab_src)
+        self.assertIn("char_budget = 9600", kaggle_src)
+        self.assertIn("min_gap_s: float = 0.33", colab_src)
+        self.assertIn("min_gap_s: float = 0.33", kaggle_src)
         self.assertIn("_release_cuda_vram", colab_src)
         self.assertIn("_release_cuda_vram", kaggle_src)
         self.assertIn("_pack_adaptive_gpu_batches", colab_src)
@@ -1143,6 +1153,79 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         wf2.from_dict(saved)
         self.assertFalse(wf2.chk_queue_next_to_source.isChecked())
         wf.chk_queue_next_to_source.setChecked(True)
+
+    def test_v9_multi_file_queue_qa_retention_and_parallel_batch_regen(self):
+        import tempfile
+        import types
+        import numpy as np
+        import soundfile as sf
+        from omnivoice.gui.workflow_widget import WorkflowWidget
+        from omnivoice.gui.dialogs.qa_review_dialog import _BatchSegmentRegenWorker
+
+        wf = WorkflowWidget(workflow_id=98, workflow_name="QA Queue Retention")
+        wf._reset_qa_review_state()
+
+        # File 1 finishes with 1 QA warning
+        w1 = types.SimpleNamespace(
+            generated_records=[
+                {"seq": 1, "text": "Câu một ổn.", "path": "ep1_1.wav", "duration": 2.0, "speaker": "BLV", "qa_passed": True, "qa_reasons": []},
+                {"seq": 2, "text": "Cần đọc lại Etihad.", "path": "ep1_2.wav", "duration": 2.5, "speaker": "BLV", "qa_passed": False, "qa_reasons": ["garbled_name(etihad)"]},
+            ],
+            synced_srt_path=r"D:\TEMP\ep1\subtitles_synced.srt",
+            pause_sec=0.35,
+            synth_kwargs={"speed": 1.0},
+        )
+        wf._update_qa_review_from_worker(w1, master_wav_path=r"D:\TEMP\ep1\02-VOICE-OVER.wav", append=True, source_label="ep1.txt")
+
+        # File 2 finishes cleanly (0 warnings) -> File 1 warnings MUST NOT be wiped
+        w2 = types.SimpleNamespace(
+            generated_records=[
+                {"seq": 1, "text": "Câu tập hai sạch.", "path": "ep2_1.wav", "duration": 2.1, "speaker": "BLV", "qa_passed": True, "qa_reasons": []},
+            ],
+            synced_srt_path=r"D:\TEMP\ep2\subtitles_synced.srt",
+            pause_sec=0.35,
+            synth_kwargs={"speed": 1.0},
+        )
+        wf._update_qa_review_from_worker(w2, master_wav_path=r"D:\TEMP\ep2\02-VOICE-OVER.wav", append=True, source_label="ep2.txt")
+
+        self.assertEqual(len(wf._last_generated_records), 3)
+        self.assertEqual(wf._last_generated_records[1]["source_label"], "ep1.txt")
+        self.assertEqual(wf._last_generated_records[2]["source_label"], "ep2.txt")
+        self.assertIn("1 Câu QA", wf.btn_qa_review.text())
+        self.assertIn("2 file", wf.btn_qa_review.text())
+
+        # Parallel batch segment regeneration uses generate_studio_batch with auto_qa=False
+        batch_calls = []
+
+        class _FakeClient:
+            def generate_studio_batch(self, items, voices_prompts, **kwargs):
+                batch_calls.append((items, dict(voices_prompts), kwargs))
+                sr = 24000
+                t = np.arange(int(1.2 * sr)) / sr
+                tone = (0.15 * np.sin(2.0 * np.pi * 210.0 * t)).astype(np.float32)
+                return [(tone, sr) for _ in items]
+
+        with tempfile.TemporaryDirectory() as td:
+            p1 = os.path.join(td, "seg1.wav")
+            p2 = os.path.join(td, "seg2.wav")
+            prompt_obj = {"ref_code": "dummy"}
+            jobs = [
+                {"row_key": 0, "seq": 2, "text": "Sân nhà Etihad đón khách.", "out_path": p1, "synth_kwargs": {"voice_clone_prompt": prompt_obj, "speed": 1.0}},
+                {"row_key": 5, "seq": 4, "text": "Everton quyết tâm giành điểm.", "out_path": p2, "synth_kwargs": {"voice_clone_prompt": prompt_obj, "speed": 1.05}},
+            ]
+            bw = _BatchSegmentRegenWorker(jobs=jobs, colab_client=_FakeClient(), synth_kwargs={"voice_clone_prompt": prompt_obj})
+            results = []
+            bw.batch_finished.connect(lambda ok, fail, cancel: results.append((ok, fail, cancel)))
+            bw.run()
+
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0][0]), 2)
+            self.assertFalse(batch_calls[0][2]["auto_qa"])
+            self.assertEqual(results, [(2, 0, False)])
+            self.assertTrue(os.path.isfile(p1) and os.path.isfile(p2))
+            d1, sr1 = sf.read(p1)
+            self.assertEqual(sr1, 24000)
+            self.assertGreater(len(d1), 12000)
 
 
 if __name__ == "__main__":

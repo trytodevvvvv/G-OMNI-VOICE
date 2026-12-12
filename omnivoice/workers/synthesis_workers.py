@@ -5,6 +5,7 @@ import os
 import re
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import soundfile as sf
 from PySide6.QtCore import QThread, Signal
@@ -284,7 +285,29 @@ class SynthesisWorker(QThread):
                             a_np = a_np.astype(np.float32) / 32768.0
                         batch_outputs.append((a_np, s_r))
 
+                # Pre-master all clips in this batch in parallel on CPU threads
+                prepared_clips = []
                 for offset, (audio_np, sr) in enumerate(batch_outputs):
+                    sr_use = sr or sampling_rate
+                    if sr:
+                        sampling_rate = sr
+                    arr = audio_np.squeeze() if len(audio_np.shape) > 1 else audio_np
+                    arr_f = (arr.astype(np.float32) / 32768.0) if arr.dtype == np.int16 else arr.astype(np.float32)
+                    prepared_clips.append((offset, arr_f, sr_use))
+
+                def _master_one(item):
+                    off, arr_f, sr_u = item
+                    if arr_f.size > 0 and sr_u > 0:
+                        arr_f = apply_youtube_broadcast_mastering(arr_f, sr_u, target_lufs=-14.0)
+                    return off, arr_f
+
+                if len(prepared_clips) > 1:
+                    with ThreadPoolExecutor(max_workers=min(len(prepared_clips), 8)) as m_pool:
+                        mastered_list = list(m_pool.map(_master_one, prepared_clips))
+                else:
+                    mastered_list = [_master_one(p) for p in prepared_clips]
+
+                for offset, audio_float in mastered_list:
                     if not self._is_running:
                         self.finished.emit(np.array([], dtype=np.int16), 0, "Stopped by user")
                         return
@@ -293,17 +316,6 @@ class SynthesisWorker(QThread):
                     global_seq = idx + 1
                     seg_text_orig = batch_segs[offset] if offset < len(batch_segs) else ""
                     pause_after = float(segment_pauses[idx]) if idx < len(segment_pauses) else 0.0
-                    if sr:
-                        sampling_rate = sr
-                    if len(audio_np.shape) > 1:
-                        audio_np = audio_np.squeeze()
-                    if audio_np.dtype == np.int16:
-                        audio_float = audio_np.astype(np.float32) / 32768.0
-                    else:
-                        audio_float = audio_np.astype(np.float32)
-
-                    if audio_float.size > 0 and sampling_rate > 0:
-                        audio_float = apply_youtube_broadcast_mastering(audio_float, sampling_rate, target_lufs=-14.0)
                     audio_save = np.clip(audio_float * 32767.0, -32768, 32767).astype(np.int16)
 
                     file_path = ""

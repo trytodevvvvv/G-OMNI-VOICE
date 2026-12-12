@@ -297,6 +297,26 @@ class TestAutoQA(unittest.TestCase):
         self.assertFalse(eval_spike["passed"])
         self.assertTrue(any(str(r).startswith("pitch_spike") for r in eval_spike["reasons"]))
 
+    def test_v9_whisper_proper_aliases_and_breath_tolerance(self):
+        # Whisper Vietnamese phonetic transcriptions for Etihad / Everton pass cleanly
+        r_alias = score_asr_transcript(
+            "Câu lạc bộ chủ sân Etihad sẽ tiếp đón Everton vào cuối tuần này.",
+            "câu lạc bộ chủ sân ê ti hát sẽ tiếp đón e vơ tơn vào cuối tuần này",
+        )
+        self.assertTrue(r_alias["passed"], f"Expected Whisper aliases to pass: {r_alias}")
+
+        # Natural 0.27s breath pause with comma inside sentence passes, avoiding false-positive QA retries
+        sr = 24000
+        natural_wav = np.concatenate([
+            self._make_speech(1.4, sr),
+            self._make_silence(0.27, sr),
+            self._make_speech(1.4, sr),
+        ])
+        r_breath = detect_internal_silence_glitches(
+            natural_wav, sr, "Với lực lượng hiện tại, Manchester United tự tin bước vào trận đấu."
+        )
+        self.assertTrue(r_breath["passed"], f"Natural 0.27s breath gap should pass: {r_breath}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -645,7 +645,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v8"
+SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v9"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1020,6 +1020,20 @@ _QA_KEY_PROPER_TERMS = {
     "gtech", "derby",
 }
 _QA_PROPER_ALIASES = {
+    "arsenal": ("arsenal", "asenan", "acenal", "axenan", "arxenal"),
+    "etihad": ("etihad", "ê ti hát", "e ti hat", "etihat", "e ti hát", "ê ti hat"),
+    "everton": ("everton", "e vơ tơn", "evoton", "e vo ton", "evertơn", "e vơ tân"),
+    "manchester": ("manchester", "man chet tơ", "man che x tơ", "manches tơ"),
+    "liverpool": ("liverpool", "li vơ pun", "liverpun", "li vo pun"),
+    "chelsea": ("chelsea", "chen xi", "chelsi", "chel si"),
+    "newcastle": ("newcastle", "niu cat xo", "niu cas tồ", "new casto"),
+    "emirates": ("emirates", "e mi ret", "emirates"),
+    "anfield": ("anfield", "an phiu", "an fiu"),
+    "wembley": ("wembley", "uem bli", "wem bli"),
+    "bernabeu": ("bernabeu", "bec na beu", "bernabeo"),
+    "stamford": ("stamford", "xtam phot", "stam phot"),
+    "premier": ("premier", "pre mia", "prơ mia"),
+    "champions": ("champions", "cham pi on", "chăm pi ôn"),
     "brentford": ("brentford", "brandfort", "brenford", "brenfort"),
     "sunderland": ("sunderland", "sanderlund", "sanderland"),
     "madrid": ("madrid", "madrit", "madid", "madit"),
@@ -1049,7 +1063,7 @@ def _qa_strip_accents(s: str) -> str:
     decomposed = _qa_unicodedata.normalize("NFKD", s.replace("đ", "d").replace("Đ", "D"))
     return "".join(ch for ch in decomposed if _qa_unicodedata.category(ch) != "Mn")
 
-def _qa_detect_silence_glitches(audio: np.ndarray, sr: int, text: str, min_gap_s: float = 0.25) -> dict:
+def _qa_detect_silence_glitches(audio: np.ndarray, sr: int, text: str, min_gap_s: float = 0.33) -> dict:
     if audio is None or audio.size == 0 or sr <= 0:
         return {"passed": False, "gap_count": 0, "max_gap": 0.0, "allowed_gaps": 0, "penalty": 0.50, "reason": "empty_audio"}
     mono = np.mean(audio, axis=0) if audio.ndim > 1 else audio
@@ -1086,7 +1100,7 @@ def _qa_detect_silence_glitches(audio: np.ndarray, sr: int, text: str, min_gap_s
     sent_parts = [p.strip() for p in re.split(r"[.!?…。！？]+(?=\s+|$)", clean_t) if p.strip()]
     mid_sents = max(0, len(sent_parts) - 1)
     clause_cnt = sum(1 for c in clean_t if c in ",;:—–、，；：")
-    allowed_gaps = clause_cnt + mid_sents
+    allowed_gaps = clause_cnt + mid_sents + 1
     max_gap = max(gaps) if gaps else (max(micro_gaps) if micro_gaps else 0.0)
     gap_count = len(gaps)
     micro_count = len(micro_gaps)
@@ -1094,19 +1108,19 @@ def _qa_detect_silence_glitches(audio: np.ndarray, sr: int, text: str, min_gap_s
     if gap_count > allowed_gaps:
         passed = False
         reason = f"excess_internal_pauses({gap_count}>{allowed_gaps})"
-        penalty = min(0.45, 0.18 * (gap_count - allowed_gaps))
-    elif mid_sents == 0 and clause_cnt == 0 and max_gap >= 0.22:
+        penalty = min(0.45, 0.16 * (gap_count - allowed_gaps))
+    elif mid_sents == 0 and clause_cnt == 0 and max_gap >= 0.30:
         passed = False
         reason = f"mid_phrase_pause_no_comma({max_gap:.2f}s)"
-        penalty = min(0.42, 0.22 + (max_gap - 0.22))
-    elif mid_sents == 0 and clause_cnt == 0 and micro_count >= 2:
+        penalty = min(0.42, 0.22 + (max_gap - 0.30))
+    elif mid_sents == 0 and clause_cnt == 0 and micro_count >= 3:
         passed = False
         reason = f"choppy_micro_pauses({micro_count})"
-        penalty = min(0.35, 0.15 * micro_count)
-    elif mid_sents == 0 and max_gap >= 0.36:
+        penalty = min(0.35, 0.12 * (micro_count - 1))
+    elif mid_sents == 0 and max_gap >= 0.44:
         passed = False
         reason = f"hard_stop_in_sentence({max_gap:.2f}s)"
-        penalty = min(0.42, 0.22 + (max_gap - 0.36))
+        penalty = min(0.42, 0.22 + (max_gap - 0.44))
     return {"passed": passed, "gap_count": gap_count, "micro_gap_count": micro_count, "max_gap": max_gap, "allowed_gaps": allowed_gaps, "penalty": round(penalty, 4), "reason": reason}
 
 def _qa_score_asr(expected_text: str, asr_text: str) -> dict:
@@ -1265,10 +1279,45 @@ def _qa_transcribe_batch(audios: list, sr: int, is_vi_flags: list, texts: list) 
     if not vi_inputs:
         return results
     try:
-        try:
-            outs = asr_pipe(vi_inputs, batch_size=min(16, len(vi_inputs)), generate_kwargs={"language": "vietnamese"})
-        except TypeError:
-            outs = asr_pipe(vi_inputs, batch_size=min(16, len(vi_inputs)))
+        from torch.utils.data import Dataset as _TorchDataset
+
+        class _AsrMemDataset(_TorchDataset):
+            def __init__(self, items):
+                self._items = items
+            def __len__(self):
+                return len(self._items)
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        ds = _AsrMemDataset(vi_inputs)
+        n_vi = len(vi_inputs)
+        if n_vi > 32:
+            _release_cuda_vram()
+        candidate_bs = []
+        for cap in (64, 32, 16, 8):
+            val = min(cap, n_vi)
+            if val > 0 and val not in candidate_bs:
+                candidate_bs.append(val)
+        outs = None
+        last_err = None
+        for asr_bs in candidate_bs:
+            try:
+                try:
+                    outs = list(asr_pipe(ds, batch_size=asr_bs, generate_kwargs={"language": "vietnamese"}))
+                except TypeError:
+                    outs = list(asr_pipe(ds, batch_size=asr_bs))
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                err_low = str(exc).lower()
+                if "out of memory" in err_low or "cuda error" in err_low or "cudnn" in err_low or "cublas" in err_low:
+                    print(f"⚠️ [Auto-QA Whisper] OOM ở batch_size={asr_bs}, đang dọn VRAM và hạ batch...")
+                    _release_cuda_vram()
+                    continue
+                raise
+        if outs is None:
+            raise last_err or RuntimeError("Whisper ASR batch failed")
         if isinstance(outs, dict):
             outs = [outs]
         for idx, o in zip(vi_indices, outs):
@@ -1584,7 +1633,7 @@ def _pack_adaptive_gpu_batches(items_list: list, text_getter, max_batch: int = 6
             pass
     if total_vram_gb >= 20.0:
         return [sorted_items[i : i + max_batch] for i in range(0, len(sorted_items), max_batch)]
-    char_budget = 6400 if free_vram_gb >= 9.2 else (4400 if free_vram_gb >= 6.5 else 2600)
+    char_budget = 9600 if free_vram_gb >= 9.2 else (6800 if free_vram_gb >= 6.5 else 3600)
     batches, cur, cur_max = [], [], 0
     for it in sorted_items:
         t_len = max(32, len(text_getter(it)))
@@ -2249,7 +2298,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
 
                 initial_fail_cnt = len(failed_queue)
                 fixed_cnt = 0
-                for retry_round in (1, 2, 3):
+                for retry_round in (1, 2):
                     if not failed_queue:
                         break
                     sample_reasons = ", ".join(r["reasons"][0] for _, r, _ in failed_queue[:3] if r["reasons"])

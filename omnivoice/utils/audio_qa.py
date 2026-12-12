@@ -45,6 +45,20 @@ _QA_KEY_PROPER_TERMS = {
     "etihad", "anfield", "wembley", "bernabeu", "maradona",
 }
 _QA_PROPER_ALIASES = {
+    "arsenal": ("arsenal", "asenan", "acenal", "axenan", "arxenal"),
+    "etihad": ("etihad", "ê ti hát", "e ti hat", "etihat", "e ti hát", "ê ti hat"),
+    "everton": ("everton", "e vơ tơn", "evoton", "e vo ton", "evertơn", "e vơ tân"),
+    "manchester": ("manchester", "man chet tơ", "man che x tơ", "manches tơ"),
+    "liverpool": ("liverpool", "li vơ pun", "liverpun", "li vo pun"),
+    "chelsea": ("chelsea", "chen xi", "chelsi", "chel si"),
+    "newcastle": ("newcastle", "niu cat xo", "niu cas tồ", "new casto"),
+    "emirates": ("emirates", "e mi ret", "emirates"),
+    "anfield": ("anfield", "an phiu", "an fiu"),
+    "wembley": ("wembley", "uem bli", "wem bli"),
+    "bernabeu": ("bernabeu", "bec na beu", "bernabeo"),
+    "stamford": ("stamford", "xtam phot", "stam phot"),
+    "premier": ("premier", "pre mia", "prơ mia"),
+    "champions": ("champions", "cham pi on", "chăm pi ôn"),
     "brentford": ("brentford", "brandfort", "brenford", "brenfort"),
     "sunderland": ("sunderland", "sanderlund", "sanderland"),
     "madrid": ("madrid", "madrit", "madid", "madit"),
@@ -84,7 +98,7 @@ def detect_internal_silence_glitches(
     audio: np.ndarray,
     sr: int,
     text: str,
-    min_gap_s: float = 0.28,
+    min_gap_s: float = 0.33,
 ) -> Dict[str, object]:
     """
     Layer 1: Inspect waveform RMS envelope for unnatural mid-sentence pauses.
@@ -173,18 +187,18 @@ def detect_internal_silence_glitches(
         passed = False
         reason = f"excess_internal_pauses({gap_count}>{allowed_gaps})"
         penalty = min(0.45, 0.15 * (gap_count - allowed_gaps))
-    elif mid_sents == 0 and clause_cnt == 0 and max_gap >= 0.25:
+    elif mid_sents == 0 and clause_cnt == 0 and max_gap >= 0.30:
         passed = False
         reason = f"mid_phrase_pause_no_comma({max_gap:.2f}s)"
-        penalty = min(0.40, 0.20 + (max_gap - 0.25))
+        penalty = min(0.40, 0.20 + (max_gap - 0.30))
     elif mid_sents == 0 and clause_cnt == 0 and micro_count >= 3:
         passed = False
         reason = f"choppy_micro_pauses({micro_count})"
         penalty = min(0.35, 0.12 * (micro_count - 1))
-    elif mid_sents == 0 and max_gap >= 0.42:
+    elif mid_sents == 0 and max_gap >= 0.44:
         passed = False
         reason = f"hard_stop_in_sentence({max_gap:.2f}s)"
-        penalty = min(0.40, 0.20 + (max_gap - 0.42))
+        penalty = min(0.40, 0.20 + (max_gap - 0.44))
 
     return {
         "passed": passed,

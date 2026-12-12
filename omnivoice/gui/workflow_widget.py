@@ -1227,30 +1227,60 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             self.btn_qa_review.setText("🛡️ Duyệt Câu Lỗi (QA)")
             self.btn_qa_review.setStyleSheet("")
 
-    def _update_qa_review_from_worker(self, worker, master_wav_path: str = ""):
-        """Nạp danh sách câu vừa gen xong (từ Tạo Giọng hoặc Hàng Chờ .txt) vào nút Duyệt QA."""
+    def _update_qa_review_from_worker(
+        self,
+        worker,
+        master_wav_path: str = "",
+        append: bool = False,
+        source_label: str = "",
+    ):
+        """Nạp hoặc tích lũy danh sách câu vừa gen xong (1 file hoặc nhiều file Hàng Chờ) vào nút Duyệt QA."""
         if worker is None:
             return
         gen_records = getattr(worker, "generated_records", []) or []
         synced_srt = getattr(worker, "synced_srt_path", "") or ""
-        qa_warnings = getattr(worker, "qa_warnings", []) or []
         if not gen_records:
             return
-        self._last_generated_records = list(gen_records)
-        self._last_synth_kwargs = dict(getattr(worker, "kwargs", {}) or {})
-        self._last_synced_srt_path = synced_srt
-        self._last_pause_sec = float(getattr(worker, "pause_duration", 0.0) or 0.0)
-        self._last_master_wav_path = master_wav_path or ""
+        worker_kwargs = dict(getattr(worker, "kwargs", {}) or {})
+        pause_sec = float(getattr(worker, "pause_duration", 0.0) or 0.0)
+
+        enriched = []
+        for rec in gen_records:
+            r_copy = dict(rec)
+            r_copy["file_synced_srt_path"] = synced_srt
+            r_copy["file_master_wav_path"] = master_wav_path or ""
+            r_copy["file_pause_sec"] = pause_sec
+            r_copy["file_synth_kwargs"] = worker_kwargs
+            if source_label:
+                r_copy["source_label"] = source_label
+            enriched.append(r_copy)
+
+        if append and self._last_generated_records:
+            self._last_generated_records.extend(enriched)
+        else:
+            self._last_generated_records = list(enriched)
+            self._last_synth_kwargs = worker_kwargs
+            self._last_synced_srt_path = synced_srt
+            self._last_pause_sec = pause_sec
+            self._last_master_wav_path = master_wav_path or ""
+
+        if not self._last_synth_kwargs:
+            self._last_synth_kwargs = worker_kwargs
+
+        total_recs = len(self._last_generated_records)
+        total_warns = sum(1 for r in self._last_generated_records if r.get("qa_reasons"))
+        sources = {r.get("source_label") for r in self._last_generated_records if r.get("source_label")}
+        file_suffix = f" ({len(sources)} file)" if len(sources) > 1 else ""
         if hasattr(self, "btn_qa_review"):
             self.btn_qa_review.setEnabled(True)
-            if qa_warnings:
-                self.btn_qa_review.setText(f"🛡️ Sửa {len(qa_warnings)} Câu QA")
+            if total_warns > 0:
+                self.btn_qa_review.setText(f"🛡️ Sửa {total_warns} Câu QA{file_suffix}")
                 self.btn_qa_review.setStyleSheet(
                     "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
                     "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
                 )
             else:
-                self.btn_qa_review.setText(f"🛡️ Duyệt {len(gen_records)} Câu")
+                self.btn_qa_review.setText(f"🛡️ Duyệt {total_recs} Câu{file_suffix}")
                 self.btn_qa_review.setStyleSheet("")
 
     def open_qa_review_dialog(self, checked: bool = False):
