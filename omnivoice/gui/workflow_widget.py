@@ -1186,13 +1186,47 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         return base_root, worker_dir, out_file
 
     def _format_queue_display_name(self, queue_items: list, item: dict) -> str:
-        """Hiển thị tên file; nếu có nhiều file trùng tên từ nhiều thư mục, kèm tên thư mục cha."""
+        """Hiển thị tên file; tự động lùi thêm cấp thư mục cha nếu trùng tên file lẫn tên thư mục ngay trên nó (VD: .../tap-1/script/02.txt)."""
         fname = str(item.get("filename", "") or "")
-        if sum(1 for it in queue_items if it.get("filename") == fname) > 1:
-            parent_name = os.path.basename(os.path.dirname(str(item.get("file_path", "") or "")))
-            if parent_name:
-                return f"{fname} · [{parent_name}]"
-        return fname
+        dup_items = [it for it in queue_items if it.get("filename") == fname]
+        if len(dup_items) <= 1:
+            return fname
+
+        def _parent_parts(fp: str) -> list:
+            p_dir = os.path.dirname(os.path.normpath(str(fp or "")))
+            parts = []
+            while p_dir:
+                base = os.path.basename(p_dir)
+                if not base:
+                    break
+                parts.append(base)
+                nxt = os.path.dirname(p_dir)
+                if nxt == p_dir:
+                    break
+                p_dir = nxt
+            return parts
+
+        cur_parts = _parent_parts(item.get("file_path", ""))
+        if not cur_parts:
+            return fname
+
+        distinct_dirs = {
+            os.path.normcase(os.path.dirname(os.path.normpath(str(it.get("file_path", "") or ""))))
+            for it in dup_items
+        }
+        max_depth = max((len(_parent_parts(it.get("file_path", ""))) for it in dup_items), default=1)
+        chosen_depth = 1
+        for depth in range(1, min(max_depth, 4) + 1):
+            labels_at_depth = {
+                "/".join(reversed(_parent_parts(it.get("file_path", ""))[:depth]))
+                for it in dup_items
+            }
+            chosen_depth = depth
+            if len(labels_at_depth) >= len(distinct_dirs):
+                break
+
+        tag = "/".join(reversed(cur_parts[:chosen_depth]))
+        return f"{fname} · [{tag}]" if tag else fname
 
     def _open_queue_item_folder(self, queue_items: list, table_widget, fallback_dir: str):
         """Mở Explorer đúng thư mục kết quả của dòng đang chọn hoặc dòng hoàn tất gần nhất."""
@@ -1227,12 +1261,55 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             self.btn_qa_review.setText("🛡️ Duyệt Câu Lỗi (QA)")
             self.btn_qa_review.setStyleSheet("")
 
+    @staticmethod
+    def _record_source_id(rec: dict) -> str:
+        return str(rec.get("source_key") or rec.get("source_label") or "").strip()
+
+    def _refresh_qa_review_button(self):
+        """Đồng bộ nhãn & màu nút Duyệt Câu Lỗi (QA) theo trạng thái self._last_generated_records."""
+        if not hasattr(self, "btn_qa_review"):
+            return
+        total_recs = len(self._last_generated_records)
+        if total_recs == 0:
+            self.btn_qa_review.setEnabled(False)
+            self.btn_qa_review.setText("🛡️ Duyệt Câu Lỗi (QA)")
+            self.btn_qa_review.setStyleSheet("")
+            return
+        total_warns = sum(1 for r in self._last_generated_records if r.get("qa_reasons"))
+        sources = {
+            sid for sid in (self._record_source_id(r) for r in self._last_generated_records) if sid
+        }
+        file_suffix = f" ({len(sources)} file)" if len(sources) > 1 else ""
+        self.btn_qa_review.setEnabled(True)
+        if total_warns > 0:
+            self.btn_qa_review.setText(f"🛡️ Sửa {total_warns} Câu QA{file_suffix}")
+            self.btn_qa_review.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
+                "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
+            )
+        else:
+            self.btn_qa_review.setText(f"🛡️ Duyệt {total_recs} Câu{file_suffix}")
+            self.btn_qa_review.setStyleSheet("")
+
+    def _retain_qa_review_sources(self, allowed_keys: set):
+        """Chỉ giữ lại các record QA thuộc tập nguồn đang hoàn thành trong hàng chờ."""
+        if not allowed_keys or not self._last_generated_records:
+            self._reset_qa_review_state()
+            return
+        kept = [r for r in self._last_generated_records if self._record_source_id(r) in allowed_keys]
+        if not kept:
+            self._reset_qa_review_state()
+            return
+        self._last_generated_records = kept
+        self._refresh_qa_review_button()
+
     def _update_qa_review_from_worker(
         self,
         worker,
         master_wav_path: str = "",
         append: bool = False,
         source_label: str = "",
+        source_key: str = "",
     ):
         """Nạp hoặc tích lũy danh sách câu vừa gen xong (1 file hoặc nhiều file Hàng Chờ) vào nút Duyệt QA."""
         if worker is None:
@@ -1243,6 +1320,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             return
         worker_kwargs = dict(getattr(worker, "kwargs", {}) or {})
         pause_sec = float(getattr(worker, "pause_duration", 0.0) or 0.0)
+        eff_key = str(source_key or source_label or master_wav_path or synced_srt or "__single__").strip()
+        eff_label = str(source_label or (os.path.basename(master_wav_path) if master_wav_path else "Kịch bản hiện tại")).strip()
 
         enriched = []
         for rec in gen_records:
@@ -1251,12 +1330,15 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             r_copy["file_master_wav_path"] = master_wav_path or ""
             r_copy["file_pause_sec"] = pause_sec
             r_copy["file_synth_kwargs"] = worker_kwargs
-            if source_label:
-                r_copy["source_label"] = source_label
+            r_copy["source_key"] = eff_key
+            r_copy["source_label"] = eff_label
             enriched.append(r_copy)
 
         if append and self._last_generated_records:
-            self._last_generated_records.extend(enriched)
+            # Nếu file này vừa được chạy lại, thay thế bản cũ của đúng file đó và giữ nguyên tất cả file khác
+            retained = [r for r in self._last_generated_records if self._record_source_id(r) != eff_key]
+            retained.extend(enriched)
+            self._last_generated_records = retained
         else:
             self._last_generated_records = list(enriched)
             self._last_synth_kwargs = worker_kwargs
@@ -1267,21 +1349,7 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         if not self._last_synth_kwargs:
             self._last_synth_kwargs = worker_kwargs
 
-        total_recs = len(self._last_generated_records)
-        total_warns = sum(1 for r in self._last_generated_records if r.get("qa_reasons"))
-        sources = {r.get("source_label") for r in self._last_generated_records if r.get("source_label")}
-        file_suffix = f" ({len(sources)} file)" if len(sources) > 1 else ""
-        if hasattr(self, "btn_qa_review"):
-            self.btn_qa_review.setEnabled(True)
-            if total_warns > 0:
-                self.btn_qa_review.setText(f"🛡️ Sửa {total_warns} Câu QA{file_suffix}")
-                self.btn_qa_review.setStyleSheet(
-                    "background-color: rgba(245, 158, 11, 0.22); color: #f59e0b; "
-                    "border: 1px solid rgba(245, 158, 11, 0.6); font-weight: 700;"
-                )
-            else:
-                self.btn_qa_review.setText(f"🛡️ Duyệt {total_recs} Câu{file_suffix}")
-                self.btn_qa_review.setStyleSheet("")
+        self._refresh_qa_review_button()
 
     def open_qa_review_dialog(self, checked: bool = False):
         if not self._last_generated_records:
@@ -1296,7 +1364,11 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             master_wav_path=self._last_master_wav_path,
             parent=self.window(),
         )
+        if hasattr(dlg, "records_updated"):
+            dlg.records_updated.connect(self._refresh_qa_review_button)
         dlg.exec()
+        self._last_generated_records = list(dlg.records)
+        self._refresh_qa_review_button()
 
     def on_synth_finished(self, waveform, sr, error):
         self.elapsed_timer.stop()

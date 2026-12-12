@@ -1227,6 +1227,101 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             self.assertEqual(sr1, 24000)
             self.assertGreater(len(d1), 12000)
 
+    def test_v10_nested_script_folder_disambiguation_and_multifile_qa_dialog_filter(self):
+        import tempfile
+        import types
+        from omnivoice.gui.workflow_widget import WorkflowWidget
+        from omnivoice.gui.dialogs.qa_review_dialog import QAReviewDialog
+
+        wf = WorkflowWidget(workflow_id=97, workflow_name="QA Multi-File UI")
+        wf._reset_qa_review_state()
+
+        # 1. Nested duplicate directories (e.g. .../epX/script/02-VOICE-OVER.txt) must be disambiguated automatically
+        q_items = [
+            {"file_path": r"D:\YT\short-2026-12-ep1\script\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 100, "status": "done"},
+            {"file_path": r"D:\YT\short-2026-12-ep2\script\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 120, "status": "done"},
+            {"file_path": r"D:\YT\short-2026-12-ep3\script\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 110, "status": "done"},
+            {"file_path": r"D:\YT\short-2026-12-ep4\script\02-VOICE-OVER.txt", "filename": "02-VOICE-OVER.txt", "char_count": 130, "status": "done"},
+        ]
+        self.assertEqual(wf._format_queue_display_name(q_items, q_items[0]), "02-VOICE-OVER.txt · [short-2026-12-ep1/script]")
+        self.assertEqual(wf._format_queue_display_name(q_items, q_items[3]), "02-VOICE-OVER.txt · [short-2026-12-ep4/script]")
+
+        with tempfile.TemporaryDirectory() as td:
+            # Files 1..3 clean, File 4 has 1 warning
+            for idx, it in enumerate(q_items, start=1):
+                recs = [
+                    {"seq": 1, "text": f"Tập {idx} câu 1.", "path": os.path.join(td, f"ep{idx}_1.wav"), "duration": 2.0, "qa_passed": True, "qa_reasons": []},
+                    {"seq": 2, "text": f"Tập {idx} câu 2.", "path": os.path.join(td, f"ep{idx}_2.wav"), "duration": 2.2, "qa_passed": (idx != 4), "qa_reasons": ([] if idx != 4 else ["near_stutter(da_danh)"])},
+                ]
+                w = types.SimpleNamespace(
+                    generated_records=recs,
+                    synced_srt_path=os.path.join(td, f"ep{idx}.srt"),
+                    pause_duration=0.35,
+                    kwargs={"speed": 1.0},
+                )
+                wf._update_qa_review_from_worker(
+                    w,
+                    master_wav_path=os.path.join(td, f"ep{idx}.wav"),
+                    append=True,
+                    source_label=wf._format_queue_display_name(q_items, it),
+                    source_key=wf._queue_source_key(it),
+                )
+
+            self.assertIn("1 Câu QA (4 file)", wf.btn_qa_review.text())
+
+            # Retaining done_keys keeps files 1..3 even when running a newly queued file 4
+            done_keys = {wf._queue_source_key(it) for it in q_items[:3]}
+            wf._retain_qa_review_sources(done_keys)
+            self.assertEqual(len(wf._last_generated_records), 6)
+            self.assertIn("3 file", wf.btn_qa_review.text())
+
+            # Re-add File 4 cleanly -> total 8 records across 4 distinct files
+            w4 = types.SimpleNamespace(
+                generated_records=[
+                    {"seq": 1, "text": "Tập 4 câu 1.", "path": os.path.join(td, "ep4_1.wav"), "duration": 2.0, "qa_passed": True, "qa_reasons": []},
+                    {"seq": 2, "text": "Tập 4 câu 2.", "path": os.path.join(td, "ep4_2.wav"), "duration": 2.2, "qa_passed": False, "qa_reasons": ["near_stutter(da_danh)"]},
+                ],
+                synced_srt_path=os.path.join(td, "ep4.srt"),
+                pause_duration=0.35,
+                kwargs={"speed": 1.0},
+            )
+            wf._update_qa_review_from_worker(
+                w4,
+                master_wav_path=os.path.join(td, "ep4.wav"),
+                append=True,
+                source_label=wf._format_queue_display_name(q_items, q_items[3]),
+                source_key=wf._queue_source_key(q_items[3]),
+            )
+            self.assertEqual(len(wf._last_generated_records), 8)
+
+            # Open QA Review Dialog & verify multi-file ComboBox + dedicated 'Kịch bản' column + clean-file browsing
+            dlg = QAReviewDialog(records=wf._last_generated_records, colab_client=wf.colab_client, synth_kwargs=wf._last_synth_kwargs)
+            dlg.records_updated.connect(wf._refresh_qa_review_button)
+            self.assertEqual(dlg.cb_source_filter.count(), 5)  # All + 4 files
+            self.assertEqual(dlg.table.columnCount(), 6)
+            self.assertEqual(dlg.table.rowCount(), 1)  # Default: only warning row (from File 4)
+            self.assertTrue(dlg.table.item(0, 1).text().startswith("[4]"))
+
+            # Selecting clean File 1 auto-reveals all 2 sentences of File 1 instead of blanking out
+            dlg.cb_source_filter.setCurrentIndex(1)
+            self.assertEqual(dlg.table.rowCount(), 2)
+            self.assertFalse(dlg.chk_only_warnings.isChecked())
+            self.assertTrue(dlg.table.item(0, 1).text().startswith("[1]"))
+
+            # Switching back to All restores only-warnings view cleanly
+            dlg.cb_source_filter.setCurrentIndex(0)
+            self.assertEqual(dlg.table.rowCount(), 1)
+            self.assertTrue(dlg.chk_only_warnings.isChecked())
+
+            # Fixing warning updates parent WorkflowWidget QA button immediately via signal
+            rk = next(iter(dlg._row_widgets.keys()))
+            dlg._on_regen_finished(rk, os.path.join(td, "ep4_2.wav"), 2.15, "")
+            wf._last_generated_records = list(dlg.records)
+            wf._refresh_qa_review_button()
+            self.assertIn("Duyệt 8 Câu (4 file)", wf.btn_qa_review.text())
+            self.assertTrue(os.path.isfile(os.path.join(td, "ep4.srt")))
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

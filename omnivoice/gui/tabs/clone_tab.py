@@ -998,6 +998,11 @@ class VoiceCloneTabMixin:
         else:
             self.lbl_queue_status.setText(f"Tiến độ: {done_cnt}/{total} ({int(done_cnt/total*100) if total else 0}%)")
 
+    @staticmethod
+    def _queue_source_key(item: dict) -> str:
+        fp = str(item.get("file_path", "") or "").strip()
+        return os.path.normcase(os.path.abspath(fp)) if fp else ""
+
     def start_queue(self):
         if not self.script_queue:
             QMessageBox.information(self, "Thông báo", "Hàng chờ đang rỗng! Vui lòng bấm '➕ Thêm File (.txt)' hoặc '📁 Thêm Thư Mục' để thêm kịch bản.")
@@ -1031,8 +1036,16 @@ class VoiceCloneTabMixin:
             else:
                 return
 
-        if hasattr(self, "_reset_qa_review_state"):
-            self._reset_qa_review_state()
+        done_keys = {
+            self._queue_source_key(it)
+            for it in self.script_queue
+            if it.get("status") == "done" and it.get("file_path")
+        }
+        if not done_keys:
+            if hasattr(self, "_reset_qa_review_state"):
+                self._reset_qa_review_state()
+        elif hasattr(self, "_retain_qa_review_sources"):
+            self._retain_qa_review_sources(done_keys)
         self.is_queue_running = True
         self.set_controls_enabled(False)
         self.btn_stop_queue.setEnabled(True)
@@ -1116,6 +1129,7 @@ class VoiceCloneTabMixin:
             naming_format=naming_fmt,
             voice_name=voice_name,
             split_mode=split_mode,
+            source_tag=("" if split_files else f"q{next_idx + 1}_{os.path.splitext(item['filename'])[0]}"),
         )
         self.queue_worker.progress.connect(self.on_synth_progress)
         self.queue_worker.segment_done.connect(
@@ -1172,11 +1186,13 @@ class VoiceCloneTabMixin:
                     self.last_output_path = gen_files[0]
                 if hasattr(self, "queue_worker") and hasattr(self, "_update_qa_review_from_worker"):
                     src_lbl = self._format_queue_display_name(self.script_queue, item)
+                    src_key = self._queue_source_key(item)
                     self._update_qa_review_from_worker(
                         self.queue_worker,
                         master_wav_path=master_saved,
                         append=True,
                         source_label=src_lbl,
+                        source_key=src_key,
                     )
                 item["status"] = "done"
                 if gen_files and len(waveform) > 0:

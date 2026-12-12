@@ -35,6 +35,7 @@ class SynthesisWorker(QThread):
         voice_name: str = "",
         pause_duration: float = 0.40,
         split_mode: str = "sentence",
+        source_tag: str = "",
     ):
         super().__init__()
         self.text = text
@@ -48,6 +49,7 @@ class SynthesisWorker(QThread):
         self.voice_name = voice_name
         self.pause_duration = float(pause_duration)
         self.split_mode = split_mode if split_mode in ("sentence", "line") else "sentence"
+        self.source_tag = str(source_tag or "").strip()
         self.generated_files = []
         self.generated_records = []
         self.synced_srt_path = ""
@@ -214,11 +216,13 @@ class SynthesisWorker(QThread):
             if self.output_dir:
                 os.makedirs(self.output_dir, exist_ok=True)
             qa_seg_dir = ""
+            safe_tag = re.sub(r"[^\w\-_]", "_", self.source_tag).strip("_") if self.source_tag else ""
             if self.output_dir:
                 if self.split_files:
                     qa_seg_dir = self.output_dir
                 else:
-                    qa_seg_dir = os.path.join(self.output_dir, ".qa_master_parts")
+                    parts_dir = f".qa_master_parts_{safe_tag}" if safe_tag else ".qa_master_parts"
+                    qa_seg_dir = os.path.join(self.output_dir, parts_dir)
                     os.makedirs(qa_seg_dir, exist_ok=True)
 
             raw_vname = self.voice_name.strip() or (
@@ -350,7 +354,8 @@ class SynthesisWorker(QThread):
 
             if self.output_dir and self.generated_records:
                 try:
-                    srt_out = os.path.join(self.output_dir, "subtitles_synced.srt")
+                    srt_name = (f"{safe_tag}_synced.srt" if (not self.split_files and safe_tag) else "subtitles_synced.srt")
+                    srt_out = os.path.join(self.output_dir, srt_name)
                     self.synced_srt_path = write_synchronized_srt(
                         self.generated_records,
                         srt_out,

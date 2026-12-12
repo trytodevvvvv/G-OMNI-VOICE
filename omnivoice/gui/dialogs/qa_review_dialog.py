@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from omnivoice.gui.styles import get_theme_tokens
+from omnivoice.gui.widgets.studio_combo_box import StudioComboBox
 from omnivoice.utils.audio_mastering import (
     apply_youtube_broadcast_mastering,
     write_synchronized_srt,
@@ -205,6 +206,8 @@ class _BatchSegmentRegenWorker(QThread):
 
 
 class QAReviewDialog(QDialog):
+    records_updated = Signal()
+
     def __init__(
         self,
         records: list,
@@ -217,7 +220,7 @@ class QAReviewDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("🛡️ Duyệt & Tạo Lại Câu Lỗi (1-Click QA Review)")
-        self.resize(1080, 640)
+        self.resize(1120, 660)
         self.records = list(records or [])
         self.colab_client = colab_client
         self.synth_kwargs = dict(synth_kwargs or {})
@@ -226,7 +229,9 @@ class QAReviewDialog(QDialog):
         self.master_wav_path = master_wav_path or ""
         self._active_workers = {}
         self._batch_worker = None
-        self._row_widgets = {}  # seq -> dict of widgets
+        self._row_widgets = {}  # row_key (record index) -> dict of widgets
+        self._multi_source = False
+        self._auto_uncheck_for_clean_source = False
 
         self._player = QMediaPlayer(self)
         self._audio_out = QAudioOutput(self)
@@ -257,9 +262,23 @@ class QAReviewDialog(QDialog):
         layout.addWidget(hint)
 
         filter_row = QHBoxLayout()
+        self.source_filter_widget = QWidget()
+        source_bar = QHBoxLayout(self.source_filter_widget)
+        source_bar.setContentsMargins(0, 0, 8, 0)
+        source_bar.setSpacing(6)
+        lbl_src_filter = QLabel("📂 Kịch bản:")
+        lbl_src_filter.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {t['text_primary']};")
+        source_bar.addWidget(lbl_src_filter)
+        self.cb_source_filter = StudioComboBox()
+        self.cb_source_filter.setMinimumWidth(260)
+        self.cb_source_filter.setMaximumWidth(400)
+        self.cb_source_filter.currentIndexChanged.connect(self._on_source_filter_changed)
+        source_bar.addWidget(self.cb_source_filter)
+        filter_row.addWidget(self.source_filter_widget)
+
         self.chk_only_warnings = QCheckBox(f"Chỉ hiển thị các câu có cảnh báo Auto-QA ({warn_cnt} câu)")
         self.chk_only_warnings.setChecked(warn_cnt > 0)
-        self.chk_only_warnings.toggled.connect(self._populate_table)
+        self.chk_only_warnings.toggled.connect(self._on_only_warnings_toggled)
         filter_row.addWidget(self.chk_only_warnings)
         filter_row.addStretch()
 
@@ -288,15 +307,6 @@ class QAReviewDialog(QDialog):
         layout.addWidget(self.progress_bar)
 
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels([
-            "#STT", "Trạng thái QA", "Nội dung câu (sửa trực tiếp)", "Nghe thử", "Tạo lại"
-        ])
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table, stretch=1)
@@ -312,16 +322,113 @@ class QAReviewDialog(QDialog):
         footer.addWidget(btn_close)
         layout.addLayout(footer)
 
+        self._refresh_source_filter_items()
         self._refresh_header_counts()
 
+    @staticmethod
+    def _record_source_id(rec: dict) -> str:
+        return str(rec.get("source_key") or rec.get("source_label") or "__single__").strip()
+
+    @staticmethod
+    def _format_source_cell(label: str) -> str:
+        text = str(label or "").strip()
+        if " · [" in text:
+            fname, rest = text.split(" · [", 1)
+            folder = rest.rstrip("]")
+            short_folder = folder if len(folder) <= 28 else ("…" + folder[-27:])
+            short_fn = fname if len(fname) <= 24 else (fname[:21] + "…")
+            return f"{short_folder}\n{short_fn}"
+        return text if len(text) <= 28 else (text[:25] + "…")
+
+    def _collect_file_sources(self) -> list:
+        grouped = {}
+        order = []
+        for rec in self.records:
+            fkey = self._record_source_id(rec)
+            if fkey not in grouped:
+                flabel = str(rec.get("source_label") or os.path.basename(fkey) or f"File #{len(order) + 1}").strip()
+                grouped[fkey] = [flabel, 0, 0]
+                order.append(fkey)
+            grouped[fkey][1] += 1
+            if rec.get("qa_reasons"):
+                grouped[fkey][2] += 1
+        return [(k, grouped[k][0], grouped[k][1], grouped[k][2]) for k in order]
+
+    def _refresh_source_filter_items(self):
+        sources = self._collect_file_sources()
+        is_multi = len(sources) > 1
+        self.source_filter_widget.setVisible(is_multi)
+        if not is_multi:
+            return
+        prev_key = self.cb_source_filter.currentData() or "__ALL__"
+        self.cb_source_filter.blockSignals(True)
+        try:
+            self.cb_source_filter.clear()
+            total_c = len(self.records)
+            total_w = sum(1 for r in self.records if r.get("qa_reasons"))
+            all_badge = f"⚠️ {total_w} QA" if total_w > 0 else "✅ Sạch"
+            self.cb_source_filter.addItem(
+                f"Tất cả kịch bản ({len(sources)} file · {total_c} câu · {all_badge})",
+                "__ALL__",
+            )
+            for idx, (fkey, flabel, f_tot, f_warn) in enumerate(sources, start=1):
+                badge = f"⚠️ {f_warn} QA" if f_warn > 0 else "✅ Sạch"
+                short_lbl = flabel if len(flabel) <= 36 else (flabel[:16] + "…" + flabel[-18:])
+                self.cb_source_filter.addItem(
+                    f"[{idx}] {short_lbl} ({f_tot} câu · {badge})",
+                    fkey,
+                )
+            restored_idx = self.cb_source_filter.findData(prev_key)
+            self.cb_source_filter.setCurrentIndex(restored_idx if restored_idx >= 0 else 0)
+        finally:
+            self.cb_source_filter.blockSignals(False)
+
+    def _on_only_warnings_toggled(self, _checked: bool):
+        self._auto_uncheck_for_clean_source = False
+        self._populate_table()
+
+    def _on_source_filter_changed(self, _idx: int):
+        sel_key = self.cb_source_filter.currentData() or "__ALL__"
+        sources = {k: (lbl, tot, w) for k, lbl, tot, w in self._collect_file_sources()}
+        if sel_key != "__ALL__" and sel_key in sources:
+            flabel, tot_c, warn_c = sources[sel_key]
+            if warn_c == 0 and self.chk_only_warnings.isChecked():
+                self._auto_uncheck_for_clean_source = True
+                self.chk_only_warnings.blockSignals(True)
+                self.chk_only_warnings.setChecked(False)
+                self.chk_only_warnings.blockSignals(False)
+                self.lbl_status.setText(
+                    f"📂 Đang hiển thị toàn bộ {tot_c} câu của '{flabel}' (0 cảnh báo QA — bạn vẫn có thể nghe & gen lại từng câu)."
+                )
+            elif warn_c > 0 and self._auto_uncheck_for_clean_source:
+                self._auto_uncheck_for_clean_source = False
+                self.chk_only_warnings.blockSignals(True)
+                self.chk_only_warnings.setChecked(True)
+                self.chk_only_warnings.blockSignals(False)
+        elif sel_key == "__ALL__" and self._auto_uncheck_for_clean_source:
+            has_any_warns = any(bool(r.get("qa_reasons")) for r in self.records)
+            self._auto_uncheck_for_clean_source = False
+            if has_any_warns:
+                self.chk_only_warnings.blockSignals(True)
+                self.chk_only_warnings.setChecked(True)
+                self.chk_only_warnings.blockSignals(False)
+        self._refresh_header_counts()
+        self._populate_table()
+
     def _refresh_header_counts(self):
-        warn_cnt = sum(1 for r in self.records if r.get("qa_reasons"))
-        sources = {r.get("source_label") for r in self.records if r.get("source_label")}
+        sources = self._collect_file_sources()
+        sel_key = self.cb_source_filter.currentData() if (hasattr(self, "cb_source_filter") and len(sources) > 1) else "__ALL__"
+        if sel_key and sel_key != "__ALL__":
+            scoped = [r for r in self.records if self._record_source_id(r) == sel_key]
+        else:
+            scoped = self.records
+        warn_cnt = sum(1 for r in scoped if r.get("qa_reasons"))
+        total_warns = sum(1 for r in self.records if r.get("qa_reasons"))
         src_note = f" · {len(sources)} file" if len(sources) > 1 else ""
         self.lbl_title.setText(
             f"🛡️ DUYỆT & TẠO LẠI CÂU LỖI · "
-            f"<span style='color: {'#f59e0b' if warn_cnt else '#10b981'};'>"
-            f"{warn_cnt} câu cảnh báo / {len(self.records)} tổng câu{src_note}</span>"
+            f"<span style='color: {'#f59e0b' if total_warns else '#10b981'};'>"
+            f"{total_warns} câu cảnh báo / {len(self.records)} tổng câu{src_note}</span>"
         )
         self.chk_only_warnings.setText(f"Chỉ hiển thị các câu có cảnh báo Auto-QA ({warn_cnt} câu)")
 
@@ -334,66 +441,108 @@ class QAReviewDialog(QDialog):
             self.btn_cancel_batch.setVisible(True)
             self.btn_cancel_batch.setEnabled(True)
             self.chk_only_warnings.setEnabled(False)
+            if hasattr(self, "cb_source_filter"):
+                self.cb_source_filter.setEnabled(False)
         else:
             self.btn_cancel_batch.setVisible(False)
             self.chk_only_warnings.setEnabled(True)
+            if hasattr(self, "cb_source_filter"):
+                self.cb_source_filter.setEnabled(True)
             self.btn_regen_all.setEnabled(cnt > 0)
             self.btn_regen_all.setText(f"⚡ Tạo lại song song ({cnt} câu)" if cnt > 0 else "⚡ Tạo lại song song")
 
     def _is_batch_running(self) -> bool:
         return bool(self._batch_worker is not None and self._batch_worker.isRunning())
 
-    def _format_row_label(self, rec: dict, multi_source: bool) -> str:
+    def _format_row_label(self, rec: dict, multi_source: bool = False) -> str:
         seq = int(rec.get("seq", 1))
         dur = float(rec.get("duration", 0.0))
-        src_lbl = str(rec.get("source_label", "") or "").strip()
-        if multi_source and src_lbl:
-            short_src = src_lbl if len(src_lbl) <= 22 else (src_lbl[:19] + "...")
-            return f"#{seq:02d} ({dur:.1f}s)\n{short_src}"
         return f"#{seq:02d} ({dur:.1f}s)"
 
     def _populate_table(self):
         only_warn = self.chk_only_warnings.isChecked()
-        sources = {r.get("source_label") for r in self.records if r.get("source_label")}
+        sources = self._collect_file_sources()
         self._multi_source = len(sources) > 1
+        sel_key = self.cb_source_filter.currentData() if (self._multi_source and hasattr(self, "cb_source_filter")) else "__ALL__"
+
         self.table.setRowCount(0)
         self._row_widgets.clear()
+        if self._multi_source:
+            self.table.setColumnCount(6)
+            self.table.setHorizontalHeaderLabels([
+                "#STT", "Kịch bản", "Trạng thái QA", "Nội dung câu (sửa trực tiếp)", "Nghe thử", "Tạo lại"
+            ])
+            hdr = self.table.horizontalHeader()
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(3, QHeaderView.Stretch)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+            c_src, c_qa, c_txt, c_play, c_regen = 1, 2, 3, 4, 5
+        else:
+            self.table.setColumnCount(5)
+            self.table.setHorizontalHeaderLabels([
+                "#STT", "Trạng thái QA", "Nội dung câu (sửa trực tiếp)", "Nghe thử", "Tạo lại"
+            ])
+            hdr = self.table.horizontalHeader()
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.Stretch)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+            c_src, c_qa, c_txt, c_play, c_regen = -1, 1, 2, 3, 4
+
+        src_index_map = {k: idx for idx, (k, _lbl, _t, _w) in enumerate(sources, start=1)}
 
         for rec_idx, rec in enumerate(self.records):
+            fkey = self._record_source_id(rec)
+            if sel_key and sel_key != "__ALL__" and fkey != sel_key:
+                continue
             if only_warn and not bool(rec.get("qa_reasons")):
                 continue
             row = self.table.rowCount()
             self.table.insertRow(row)
-            self.table.setRowHeight(row, 50 if self._multi_source else 42)
+            self.table.setRowHeight(row, 48 if self._multi_source else 42)
             seq = int(rec.get("seq", rec_idx + 1))
             reasons = list(rec.get("qa_reasons", []) or [])
+            flabel = str(rec.get("source_label", "") or "").strip()
 
             item_seq = QTableWidgetItem(self._format_row_label(rec, self._multi_source))
-            if rec.get("source_label"):
-                item_seq.setToolTip(f"File: {rec.get('source_label')} · Câu #{seq}")
+            if flabel:
+                item_seq.setToolTip(f"File #{src_index_map.get(fkey, 1)}: {flabel} · Câu #{seq}")
             item_seq.setFlags(item_seq.flags() & ~Qt.ItemIsEditable)
             item_seq.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 0, item_seq)
+
+            if self._multi_source and c_src >= 0:
+                f_idx = src_index_map.get(fkey, 1)
+                src_text = f"[{f_idx}] {self._format_source_cell(flabel)}"
+                item_src = QTableWidgetItem(src_text)
+                item_src.setToolTip(flabel)
+                item_src.setFlags(item_src.flags() & ~Qt.ItemIsEditable)
+                item_src.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                self.table.setItem(row, c_src, item_src)
 
             lbl_qa = QLabel("⚠️ " + ", ".join(reasons[:2]) if reasons else "✅ Sạch")
             lbl_qa.setStyleSheet(
                 "color: #f59e0b; font-weight: 700; padding: 0 6px;" if reasons else "color: #10b981; font-weight: 700; padding: 0 6px;"
             )
-            self.table.setCellWidget(row, 1, lbl_qa)
+            self.table.setCellWidget(row, c_qa, lbl_qa)
 
             txt_edit = QLineEdit(str(rec.get("text", "")))
             txt_edit.setPlaceholderText("Sửa nội dung câu hoặc dùng {từ|cách đọc}...")
-            self.table.setCellWidget(row, 2, txt_edit)
+            self.table.setCellWidget(row, c_txt, txt_edit)
 
             btn_play = QPushButton("▶ Nghe")
             btn_play.setProperty("class", "btnSecondary")
             btn_play.clicked.connect(lambda _c=False, k=rec_idx: self._play_segment(k))
-            self.table.setCellWidget(row, 3, btn_play)
+            self.table.setCellWidget(row, c_play, btn_play)
 
             btn_regen = QPushButton("🔄 Gen lại")
             btn_regen.setProperty("class", "btnPrimaryAction")
             btn_regen.clicked.connect(lambda _c=False, k=rec_idx: self._regen_segment(k))
-            self.table.setCellWidget(row, 4, btn_regen)
+            self.table.setCellWidget(row, c_regen, btn_regen)
 
             self._row_widgets[rec_idx] = {
                 "row": row,
@@ -574,17 +723,19 @@ class QAReviewDialog(QDialog):
             srt_p = rec.get("file_synced_srt_path") if ("file_synced_srt_path" in rec) else self.synced_srt_path
             mst_p = rec.get("file_master_wav_path") if ("file_master_wav_path" in rec) else self.master_wav_path
             p_sec = float(rec.get("file_pause_sec", self.pause_sec))
-            g_id = (srt_p or "", mst_p or "", p_sec)
+            src_id = self._record_source_id(rec)
+            g_id = (src_id, srt_p or "", mst_p or "", p_sec)
             groups.setdefault(g_id, True)
 
         if not groups:
             return False
 
         has_master = False
-        for srt_p, mst_p, p_sec in groups:
+        for src_id, srt_p, mst_p, p_sec in groups:
             grp_recs = [
                 r for r in self.records
-                if ((r.get("file_synced_srt_path") if ("file_synced_srt_path" in r) else self.synced_srt_path) or "") == srt_p
+                if self._record_source_id(r) == src_id
+                and ((r.get("file_synced_srt_path") if ("file_synced_srt_path" in r) else self.synced_srt_path) or "") == srt_p
                 and ((r.get("file_master_wav_path") if ("file_master_wav_path" in r) else self.master_wav_path) or "") == mst_p
             ]
             if not grp_recs:
@@ -636,11 +787,13 @@ class QAReviewDialog(QDialog):
             w["btn_regen"].setText("🔄 Gen lại")
             w["txt_edit"].setReadOnly(False)
         self.progress_bar.setVisible(False)
+        self._refresh_source_filter_items()
         self._refresh_header_counts()
         self._update_batch_button_state()
         has_master = False
         if succeeded > 0:
             has_master = self._sync_touched_outputs(list(self._row_widgets.keys()))
+            self.records_updated.emit()
         if cancelled:
             self.lbl_status.setText(
                 f"⏹ Đã dừng tạo hàng loạt · Thành công {succeeded} câu"
@@ -671,8 +824,10 @@ class QAReviewDialog(QDialog):
             w["lbl_qa"].setText("✅ Đã sửa sạch")
             w["lbl_qa"].setStyleSheet("color: #10b981; font-weight: 700; padding: 0 6px;")
 
+        self._refresh_source_filter_items()
         self._refresh_header_counts()
         has_master = self._sync_touched_outputs([row_key])
+        self.records_updated.emit()
         extra = " + file Master" if has_master else ""
         self.lbl_status.setText(f"✅ Đã ghi đè câu #{seq:02d} ({new_dur:.2f}s · -14 LUFS) và cập nhật phụ đề .srt{extra}!")
 
