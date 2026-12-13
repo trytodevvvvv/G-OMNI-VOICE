@@ -645,7 +645,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.09-gomnivoice-vn-en-v9"
+SERVER_BUILD_VERSION = "2026.12.13-gomnivoice-vn-en-v10"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1626,14 +1626,18 @@ def _pack_adaptive_gpu_batches(items_list: list, text_getter, max_batch: int = 6
     total_vram_gb, free_vram_gb = 15.0, 10.0
     if torch.cuda.is_available():
         try:
+            torch.cuda.empty_cache()
             f_b, t_b = torch.cuda.mem_get_info(dev_idx)
             total_vram_gb = t_b / (1024 ** 3)
             free_vram_gb = f_b / (1024 ** 3)
         except Exception:
             pass
     if total_vram_gb >= 20.0:
-        return [sorted_items[i : i + max_batch] for i in range(0, len(sorted_items), max_batch)]
-    char_budget = 9600 if free_vram_gb >= 9.2 else (6800 if free_vram_gb >= 6.5 else 3600)
+        batches = [sorted_items[i : i + max_batch] for i in range(0, len(sorted_items), max_batch)]
+        if len(items_list) >= 8:
+            print(f"📦 [GPU Batch] {len(items_list)} câu -> {len(batches)} lô {[len(b) for b in batches]} | VRAM trống: {free_vram_gb:.1f}/{total_vram_gb:.1f}GB")
+        return batches
+    char_budget = 13500 if free_vram_gb >= 9.5 else (9600 if free_vram_gb >= 7.0 else 5600)
     batches, cur, cur_max = [], [], 0
     for it in sorted_items:
         t_len = max(32, len(text_getter(it)))
@@ -1647,6 +1651,8 @@ def _pack_adaptive_gpu_batches(items_list: list, text_getter, max_batch: int = 6
             cur_max = next_max
     if cur:
         batches.append(cur)
+    if len(items_list) >= 8:
+        print(f"📦 [GPU Batch] {len(items_list)} câu -> {len(batches)} lô {[len(b) for b in batches]} | VRAM trống: {free_vram_gb:.1f}/{total_vram_gb:.1f}GB (budget={char_budget})")
     return batches
 
 
@@ -3045,7 +3051,7 @@ def _start_cloudflare_tunnel(port: int):
             print(f"❌ Không thể tải cloudflared: {dl_err}")
             return None, None
 
-    protocols = ["http2", "http2", "auto"]
+    protocols = ["http2", "http2", "auto", "http2", "quic", "auto", "http2", "auto", "quic", "auto"]
     url_pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
     for attempt_idx, proto in enumerate(protocols, start=1):
@@ -3113,8 +3119,24 @@ def _start_cloudflare_tunnel(port: int):
                 pass
 
         if attempt_idx < len(protocols):
-            print(f"⚠️ Lần {attempt_idx} chưa lấy được link Cloudflare, đang thử lại sau 3 giây...")
-            time.sleep(3)
+            is_rate_limited = False
+            for _lf in ("cloudflare_stderr.log", "cloudflare.log"):
+                if os.path.exists(_lf):
+                    try:
+                        with open(_lf, "r", encoding="utf-8", errors="ignore") as _rf:
+                            _txt_low = _rf.read().lower()
+                            if "429" in _txt_low or "too many requests" in _txt_low or "tunnelstore request failed" in _txt_low:
+                                is_rate_limited = True
+                                break
+                    except Exception:
+                        pass
+            if is_rate_limited:
+                wait_s = min(30, 6 + (attempt_idx - 1) * 4) + (attempt_idx % 3)
+                print(f"⚠️ Lần {attempt_idx}/{len(protocols)} gặp giới hạn 429 Too Many Requests từ Cloudflare, chờ {wait_s} giây để hạ tải rồi thử lại...")
+            else:
+                wait_s = 4 if attempt_idx <= 3 else 6
+                print(f"⚠️ Lần {attempt_idx}/{len(protocols)} chưa lấy được link Cloudflare, đang thử lại sau {wait_s} giây...")
+            time.sleep(wait_s)
 
     return None, None
 
@@ -3165,7 +3187,7 @@ if public_url:
     except KeyboardInterrupt:
         print("Đã dừng server.")
 else:
-    print("❌ Lỗi: Không thể lấy được link Cloudflare sau 3 lần thử.")
+    print("❌ Lỗi: Không thể lấy được link Cloudflare sau 10 lần thử.")
     print("📋 Chi tiết log Cloudflare (20 dòng cuối):")
     _has_log = False
     for _lf in ("cloudflare.log", "cloudflare_stderr.log"):

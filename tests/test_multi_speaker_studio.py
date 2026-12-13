@@ -780,7 +780,7 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.09-gomnivoice-vn-en-v9")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.13-gomnivoice-vn-en-v10")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
@@ -790,8 +790,14 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertIn("for cap in (64, 32, 16, 8):", kaggle_src)
         self.assertIn("[Auto-QA Whisper] OOM", colab_src)
         self.assertIn("[Auto-QA Whisper] OOM", kaggle_src)
-        self.assertIn("char_budget = 9600", colab_src)
-        self.assertIn("char_budget = 9600", kaggle_src)
+        self.assertIn("char_budget = 13500", colab_src)
+        self.assertIn("char_budget = 13500", kaggle_src)
+        self.assertIn("[GPU Batch]", colab_src)
+        self.assertIn("[GPU Batch]", kaggle_src)
+        self.assertIn("sau 10 lần thử.", colab_src)
+        self.assertIn("sau 10 lần thử.", kaggle_src)
+        self.assertIn("429 Too Many Requests từ Cloudflare", colab_src)
+        self.assertIn("429 Too Many Requests từ Cloudflare", kaggle_src)
         self.assertIn("min_gap_s: float = 0.33", colab_src)
         self.assertIn("min_gap_s: float = 0.33", kaggle_src)
         self.assertIn("_release_cuda_vram", colab_src)
@@ -1058,58 +1064,66 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             self.assertEqual(len(re_wav), int(12000 + round(0.35 * 24000) + 24000))
 
     def test_ui_layout_no_header_truncation_and_collapsible_drawers(self):
+        from unittest.mock import patch
         from omnivoice.gui.main_window import MainWindow
 
-        win = MainWindow()
-        win.resize(1260, 760)
-        win.show()
-        self.app.processEvents()
-
-        # 1. All header buttons retain full sizeHint width (no truncated text at min width 1260px)
-        for btn in (
-            win.btn_toggle_sidebar,
-            win.btn_voice_lib_top,
-            win.btn_create_voice_top,
-            win.btn_lexicon_top,
-            win.btn_theme_toggle,
-            win.btn_hf_key_badge,
-            win.btn_more_menu,
+        # Isolate test from mutating user's real user_data/omnivoice/workflows.json on disk
+        with (
+            patch.object(MainWindow, "save_workflows_config", lambda _self: None),
+            patch.object(MainWindow, "schedule_save_workflows_config", lambda _self: None),
         ):
-            self.assertGreaterEqual(
-                btn.width(),
-                btn.sizeHint().width(),
-                f"Header button clipped: {btn.text()} ({btn.width()} < {btn.sizeHint().width()})",
-            )
+            win = MainWindow()
+            win.resize(1260, 760)
+            win.show()
+            self.app.processEvents()
 
-        # 2. Sidebar collapses/expands cleanly
-        self.assertTrue(win.sidebar_widget.isVisible())
-        win.btn_toggle_sidebar.click()
-        self.app.processEvents()
-        self.assertFalse(win.sidebar_widget.isVisible())
-        win.btn_toggle_sidebar.click()
-        self.app.processEvents()
-        self.assertTrue(win.sidebar_widget.isVisible())
+            # 1. All header buttons retain full sizeHint width (no truncated text at min width 1260px)
+            for btn in (
+                win.btn_toggle_sidebar,
+                win.btn_voice_lib_top,
+                win.btn_create_voice_top,
+                win.btn_lexicon_top,
+                win.btn_theme_toggle,
+                win.btn_hf_key_badge,
+                win.btn_more_menu,
+            ):
+                self.assertGreaterEqual(
+                    btn.width(),
+                    btn.sizeHint().width(),
+                    f"Header button clipped: {btn.text()} ({btn.width()} < {btn.sizeHint().width()})",
+                )
 
-        # 3. Workflow telemetry log & advanced settings drawers are collapsible and do not clip naming combo
-        wf = win.workflows[0]
-        self.assertFalse(wf.log_console.isVisible())
-        wf.btn_toggle_logs.click()
-        self.app.processEvents()
-        self.assertTrue(wf.log_console.isVisible())
-        wf.btn_toggle_logs.click()
+            # 2. Sidebar collapses/expands cleanly
+            self.assertTrue(win.sidebar_widget.isVisible())
+            win.btn_toggle_sidebar.click()
+            self.app.processEvents()
+            self.assertFalse(win.sidebar_widget.isVisible())
+            win.btn_toggle_sidebar.click()
+            self.app.processEvents()
+            self.assertTrue(win.sidebar_widget.isVisible())
 
-        self.assertFalse(wf.clone_adv_container.isVisible())
-        wf.btn_clone_adv_toggle.click()
-        self.app.processEvents()
-        self.assertTrue(wf.clone_adv_container.isVisible())
+            # 3. Workflow telemetry log & advanced settings drawers are collapsible and do not clip naming combo
+            wf = win.workflows[0]
+            self.assertFalse(wf.log_console.isVisible())
+            wf.btn_toggle_logs.click()
+            self.app.processEvents()
+            self.assertTrue(wf.log_console.isVisible())
+            wf.btn_toggle_logs.click()
 
-        wf.chk_clone_split.setChecked(True)
-        self.app.processEvents()
-        self.assertTrue(wf.clone_naming_row_widget.isVisible())
-        self.assertGreaterEqual(wf.cb_clone_naming.width(), 180)
-        wf.chk_clone_merge.setChecked(True)
+            self.assertFalse(wf.clone_adv_container.isVisible())
+            wf.btn_clone_adv_toggle.click()
+            self.app.processEvents()
+            self.assertTrue(wf.clone_adv_container.isVisible())
 
-        win.close()
+            orig_split = wf.chk_clone_split.isChecked()
+            wf.chk_clone_split.setChecked(True)
+            self.app.processEvents()
+            self.assertTrue(wf.clone_naming_row_widget.isVisible())
+            self.assertGreaterEqual(wf.cb_clone_naming.width(), 180)
+            wf.chk_clone_merge.setChecked(not orig_split)
+            wf.chk_clone_split.setChecked(orig_split)
+
+            win.close()
 
     def test_v8_queue_next_to_source_output_and_duplicate_filename_display(self):
         # Verify batch queue defaults to saving next to each source file (preventing overwrites across duplicate filenames)
@@ -1321,6 +1335,40 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             self.assertIn("Duyệt 8 Câu (4 file)", wf.btn_qa_review.text())
             self.assertTrue(os.path.isfile(os.path.join(td, "ep4.srt")))
             dlg.close()
+
+    def test_v10_single_shot_full_script_dispatch_above_64_sentences(self):
+        import tempfile
+        import numpy as np
+        from omnivoice.workers.synthesis_workers import SynthesisWorker
+
+        # 93 sentences should be dispatched in 1 unified studio batch (up to 256 in MP3 fast_transfer) so QA runs once at the end
+        script_93 = "\n".join(f"Câu bản tin số {i} diễn biến hấp dẫn tại Ngoại hạng Anh." for i in range(1, 94))
+        dispatched_sizes = []
+
+        class _FakeStudioClient:
+            last_batch_qa_warnings = []
+
+            def generate_studio_batch(self, items, voices_prompts, **kwargs):
+                dispatched_sizes.append(len(items))
+                sr = 24000
+                clip = (0.1 * np.sin(2.0 * np.pi * 200.0 * (np.arange(int(0.4 * sr)) / sr))).astype(np.float32)
+                return [(clip, sr) for _ in items]
+
+        with tempfile.TemporaryDirectory() as td:
+            wk = SynthesisWorker(
+                text=script_93,
+                kwargs={"voice_clone_prompt": {"ref": 1}, "fast_transfer": True, "auto_qa": True},
+                colab_client=_FakeStudioClient(),
+                split_files=True,
+                merge_master=False,
+                output_dir=td,
+                voice_name="blv",
+                split_mode="sentence",
+            )
+            wk.run()
+            self.assertEqual(dispatched_sizes, [93])
+            self.assertEqual(len(wk.generated_files), 93)
+            self.assertEqual(len(wk.generated_records), 93)
 
 
 if __name__ == "__main__":

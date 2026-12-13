@@ -582,7 +582,7 @@ class PodcastTabMixin:
             self.chk_multi_split.blockSignals(False)
         if hasattr(self, 'cb_multi_naming') and hasattr(self, 'chk_multi_split'):
             self.cb_multi_naming.setEnabled(self.chk_multi_split.isChecked())
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     def _on_multi_split_toggled(self, checked: bool):
         if hasattr(self, 'chk_multi_merge'):
@@ -591,7 +591,7 @@ class PodcastTabMixin:
             self.chk_multi_merge.blockSignals(False)
         if hasattr(self, 'cb_multi_naming'):
             self.cb_multi_naming.setEnabled(checked)
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     # =========================================================================
     # MULTI-SPEAKER-STUDIO TAB (Index 3)

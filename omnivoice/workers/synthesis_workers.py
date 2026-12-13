@@ -236,20 +236,29 @@ class SynthesisWorker(QThread):
             resolved_inst = sanitize_instruct_input(base_inst) if base_inst else None
 
             total_segments = len(segments)
-            batch_size = get_colab_batch_size()
+            gpu_batch_size = max(16, int(get_colab_batch_size() or 64))
+            fast_transfer = bool(self.kwargs.get("fast_transfer", True))
+            # Gửi trọn kịch bản (tối đa 256 câu khi nén MP3 / 128 câu khi FLAC) trong 1 phiên lên GPU
+            # để server sort độ dài toàn cục, gen xong hết toàn bộ TTS rồi check Auto-QA đúng 1 lượt ở cuối.
+            dispatch_cap = max(gpu_batch_size, 256 if fast_transfer else 128)
             sampling_rate = 24000
             audio_pieces = []
 
-            for b_start in range(0, total_segments, batch_size):
+            for b_start in range(0, total_segments, dispatch_cap):
                 if not self._is_running:
                     self.finished.emit(np.array([], dtype=np.int16), 0, "Stopped by user")
                     return
 
-                b_end = min(b_start + batch_size, total_segments)
+                b_end = min(b_start + dispatch_cap, total_segments)
                 batch_segs = segments[b_start:b_end]
                 pct = int(10 + (b_start / total_segments) * 82)
                 first_prev = batch_segs[0][:28] + ("..." if len(batch_segs[0]) > 28 else "")
-                mode_tag = "Master Auto-QA" if not self.split_files else f"Batch {len(batch_segs)}"
+                if not self.split_files:
+                    mode_tag = f"Master {len(batch_segs)} câu · Auto-QA 1 lượt"
+                elif b_start == 0 and b_end == total_segments:
+                    mode_tag = f"Toàn tập {total_segments} câu · Auto-QA 1 lượt"
+                else:
+                    mode_tag = f"Lượt {len(batch_segs)} câu"
                 self.progress.emit(
                     pct,
                     "Synthesizing",

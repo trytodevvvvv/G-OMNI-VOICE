@@ -668,7 +668,7 @@ class VoiceCloneTabMixin:
             self.cb_clone_naming.setEnabled(is_split)
         if hasattr(self, 'clone_naming_row_widget'):
             self.clone_naming_row_widget.setVisible(is_split)
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     def _on_clone_split_toggled(self, checked: bool):
         if hasattr(self, 'chk_clone_merge'):
@@ -681,7 +681,7 @@ class VoiceCloneTabMixin:
             self.cb_clone_naming.setEnabled(checked)
         if hasattr(self, 'clone_naming_row_widget'):
             self.clone_naming_row_widget.setVisible(checked)
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     def _on_prosody_preset_changed(self):
         if not hasattr(self, "cb_prosody_preset"):

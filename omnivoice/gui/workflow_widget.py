@@ -116,11 +116,13 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
             self.studio_player.setAudioOutput(self.studio_audio_output)
         return self.studio_player
 
-    def save_parent_workflows(self):
+    def save_parent_workflows(self, immediate: bool = False):
         if getattr(self, "_is_initializing", False):
             return
         mw = self.window()
-        if hasattr(mw, 'schedule_save_workflows_config'):
+        if immediate and hasattr(mw, 'save_workflows_config'):
+            mw.save_workflows_config()
+        elif hasattr(mw, 'schedule_save_workflows_config'):
             mw.schedule_save_workflows_config()
         elif hasattr(mw, 'save_workflows_config'):
             mw.save_workflows_config()

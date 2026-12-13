@@ -513,7 +513,7 @@ class VoiceSrtTabMixin:
             self.chk_srt_split.blockSignals(False)
         if hasattr(self, 'cb_srt_naming') and hasattr(self, 'chk_srt_split'):
             self.cb_srt_naming.setEnabled(self.chk_srt_split.isChecked())
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     def _on_srt_split_toggled(self, checked: bool):
         if hasattr(self, 'chk_srt_merge'):
@@ -522,7 +522,7 @@ class VoiceSrtTabMixin:
             self.chk_srt_merge.blockSignals(False)
         if hasattr(self, 'cb_srt_naming'):
             self.cb_srt_naming.setEnabled(checked)
-        self.save_parent_workflows()
+        self.save_parent_workflows(immediate=True)
 
     def add_srt_queue_files(self):
         file_paths, _ = QFileDialog.getOpenFileNames(
