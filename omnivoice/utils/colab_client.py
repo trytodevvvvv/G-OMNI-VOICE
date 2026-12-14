@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.13-gomnivoice-vn-en-v10"
+EXPECTED_SERVER_VERSION = "2026.12.14-gomnivoice-vn-en-v11"
 _NON_VERBAL_MTIME = 0.0
 
 
@@ -749,6 +749,7 @@ class ColabClient:
         if not self.is_configured():
             raise ValueError("Chưa nhập đường link Colab.")
         self.last_batch_qa_warnings = []
+        self.last_batch_perf_summary = ""
         if not items:
             return []
 
@@ -825,6 +826,7 @@ class ColabClient:
                             if status == "completed":
                                 res_json = data.get("result", {})
                                 self.last_batch_qa_warnings = list(res_json.get("qa_warnings", []) or [])
+                                self.last_batch_perf_summary = str(res_json.get("perf_summary", "") or "")
                                 default_sr = res_json.get("sampling_rate", 24000)
                                 audio_list = []
                                 for item in res_json.get("results", []):
@@ -859,6 +861,7 @@ class ColabClient:
                     if not res_json.get("success", False):
                         raise RuntimeError(res_json.get("error", "Lỗi sinh audio Studio Batch trên Colab."))
                     self.last_batch_qa_warnings = list(res_json.get("qa_warnings", []) or [])
+                    self.last_batch_perf_summary = str(res_json.get("perf_summary", "") or "")
                     default_sr = res_json.get("sampling_rate", 24000)
                     audio_list = []
                     for item in res_json.get("results", []):

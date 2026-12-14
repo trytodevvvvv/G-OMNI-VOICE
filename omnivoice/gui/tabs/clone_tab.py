@@ -1162,6 +1162,8 @@ class VoiceCloneTabMixin:
             gen_files = getattr(self.queue_worker, "generated_files", []) if hasattr(self, "queue_worker") else []
             gen_records = getattr(self.queue_worker, "generated_records", []) if hasattr(self, "queue_worker") else []
             qa_warnings = getattr(self.queue_worker, "qa_warnings", []) if hasattr(self, "queue_worker") else []
+            for _pm in (getattr(self.queue_worker, "perf_summaries", []) if hasattr(self, "queue_worker") else []):
+                self.log(f"{_pm} · {item['filename']}")
             total_qa_c = len(gen_files) if gen_files else len(gen_records)
             if qa_warnings:
                 warn_items_str = ", ".join(

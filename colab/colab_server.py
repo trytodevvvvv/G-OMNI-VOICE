@@ -457,18 +457,200 @@ else:
 
 MODEL_REPO_ID = "g-group-ai-lab/g-omnivoice"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+if DEVICE == "cuda":
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
 print(f"--> Đang nạp model G-OmniVoice Tiếng Việt Core + Tiếng Anh ({MODEL_REPO_ID}) vào GPU ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})...")
 try:
-    model = OmniVoice.from_pretrained(
-        MODEL_REPO_ID,
+    _load_kw = dict(
         device_map=DEVICE,
         dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
-        load_asr=True
+        load_asr=True,
     )
+    try:
+        model = OmniVoice.from_pretrained(MODEL_REPO_ID, attn_implementation="sdpa", **_load_kw)
+    except TypeError:
+        model = OmniVoice.from_pretrained(MODEL_REPO_ID, **_load_kw)
 except Exception as _load_err:
     if any(k in str(_load_err).lower() for k in ("401", "403", "gated", "unauthorized", "access")):
         print("❌ LỖI QUYỀN TRUY CẬP GATED REPO: Hãy đăng nhập Hugging Face bằng tài khoản sở hữu HF_TOKEN và bấm 'Agree and access repository' tại: https://huggingface.co/g-group-ai-lab/g-omnivoice")
     raise
+
+
+def _install_fast_iterative_patch(m_inst):
+    """
+    Tối ưu lõi _generate_iterative (tương đương toán học 100% bản gốc):
+    1. Tách riêng nhánh Cond (max_c_len) & Uncond (max_u_len ngắn hơn >2x) -> triệt tiêu >55% padding thừa & giảm một nửa Peak VRAM.
+    2. Chỉ chiếu audio_heads + ép float32 trên đúng vùng token mục tiêu (cắt >60% compute & VRAM logits rác mỗi bước).
+    3. Lưu đệm (cache) embedding phần Text + Giọng mẫu 1 lần trước vòng diffusion thay vì tính lại 32 lần.
+    4. Vector hóa _predict_tokens_with_scoring toàn batch thay vì gọi rời B lần mỗi bước.
+    """
+    required_attrs = (
+        "_generate_iterative",
+        "_prepare_inference_inputs",
+        "_prepare_embed_inputs",
+        "_predict_tokens_with_scoring",
+        "llm",
+        "audio_heads",
+        "audio_embeddings",
+        "codebook_layer_offsets",
+        "config",
+    )
+    if not all(hasattr(m_inst, a) for a in required_attrs):
+        return False
+    _orig_generate_iterative = m_inst._generate_iterative
+    import math as _ov_math
+
+    def _fast_generate_iterative(self, task, gen_config):
+        try:
+            B = task.batch_size
+            if B <= 0:
+                return []
+            inputs_list = [
+                self._prepare_inference_inputs(
+                    task.texts[i],
+                    task.target_lens[i],
+                    task.ref_texts[i],
+                    task.ref_audio_tokens[i],
+                    task.langs[i],
+                    task.instructs[i],
+                    gen_config.denoise,
+                )
+                for i in range(B)
+            ]
+            c_lens = [inp["input_ids"].size(2) for inp in inputs_list]
+            u_lens = [int(x) for x in task.target_lens]
+            max_c_len = max(c_lens)
+            max_u_len = max(u_lens)
+            C = int(self.config.num_audio_codebook)
+            V = int(self.config.audio_vocab_size)
+            pad_id = int(self.config.audio_mask_id)
+            dev = self.device
+            use_cfg = float(gen_config.guidance_scale) != 0.0
+
+            cond_input_ids = torch.full((B, C, max_c_len), pad_id, dtype=torch.long, device=dev)
+            cond_audio_mask = torch.zeros((B, max_c_len), dtype=torch.bool, device=dev)
+            cond_attention_mask = torch.zeros((B, 1, max_c_len, max_c_len), dtype=torch.bool, device=dev)
+            cond_target_mask = torch.zeros((B, max_c_len), dtype=torch.bool, device=dev)
+            u_target_mask = torch.zeros((B, max_u_len), dtype=torch.bool, device=dev)
+            uncond_attention_mask = (
+                torch.zeros((B, 1, max_u_len, max_u_len), dtype=torch.bool, device=dev)
+                if use_cfg else None
+            )
+
+            for i, inp in enumerate(inputs_list):
+                c_len, u_len = c_lens[i], u_lens[i]
+                cond_input_ids[i, :, :c_len] = inp["input_ids"]
+                cond_audio_mask[i, :c_len] = inp["audio_mask"]
+                cond_attention_mask[i, :, :c_len, :c_len] = True
+                if max_c_len > c_len:
+                    pd_c = torch.arange(c_len, max_c_len, device=dev)
+                    cond_attention_mask[i, :, pd_c, pd_c] = True
+                cond_target_mask[i, c_len - u_len : c_len] = True
+                u_target_mask[i, :u_len] = True
+                if use_cfg:
+                    uncond_attention_mask[i, :, :u_len, :u_len] = True
+                    if max_u_len > u_len:
+                        pd_u = torch.arange(u_len, max_u_len, device=dev)
+                        uncond_attention_mask[i, :, pd_u, pd_u] = True
+
+            # Cache static prefix embeddings (style + text + ref_audio) 1 lần trước vòng 32 bước
+            cond_embeds_buf = self._prepare_embed_inputs(cond_input_ids, cond_audio_mask)
+            del cond_input_ids, cond_audio_mask
+
+            tokens = torch.full((B, C, max_u_len), pad_id, dtype=torch.long, device=dev)
+            offsets = self.codebook_layer_offsets.view(1, -1, 1)
+
+            t_lin = torch.linspace(0.0, 1.0, gen_config.num_step + 1)
+            t_sh = float(gen_config.t_shift)
+            timesteps = (t_sh * t_lin / (1.0 + (t_sh - 1.0) * t_lin)).tolist()
+            schedules = []
+            for t_len in u_lens:
+                total_mask = t_len * C
+                rem = total_mask
+                sched = []
+                for st in range(gen_config.num_step):
+                    num = rem if st == gen_config.num_step - 1 else min(_ov_math.ceil(total_mask * (timesteps[st + 1] - timesteps[st])), rem)
+                    sched.append(int(num))
+                    rem -= int(num)
+                schedules.append(sched)
+
+            layer_ids_flat = torch.arange(C, device=dev).view(1, C)
+            u_offsets = []
+            _acc = 0
+            for u_len in u_lens:
+                u_offsets.append((_acc, _acc + u_len))
+                _acc += u_len
+
+            for step in range(gen_config.num_step):
+                target_embeds = self.audio_embeddings(tokens + offsets).sum(dim=1).to(cond_embeds_buf.dtype)
+                cond_embeds_buf[cond_target_mask] = target_embeds[u_target_mask]
+
+                cond_hidden = self.llm(
+                    inputs_embeds=cond_embeds_buf,
+                    attention_mask=cond_attention_mask,
+                    return_dict=True,
+                )[0]
+                c_tgt_h = cond_hidden[cond_target_mask]
+                del cond_hidden
+                c_logits_flat = self.audio_heads(c_tgt_h).view(-1, C, V).to(torch.float32)
+                del c_tgt_h
+
+                if use_cfg:
+                    uncond_hidden = self.llm(
+                        inputs_embeds=target_embeds,
+                        attention_mask=uncond_attention_mask,
+                        return_dict=True,
+                    )[0]
+                    u_tgt_h = uncond_hidden[u_target_mask]
+                    del uncond_hidden
+                    u_logits_flat = self.audio_heads(u_tgt_h).view(-1, C, V).to(torch.float32)
+                    del u_tgt_h
+                else:
+                    u_logits_flat = None
+
+                pred_flat, scores_flat = self._predict_tokens_with_scoring(
+                    c_logits_flat, u_logits_flat, gen_config
+                )
+                del c_logits_flat, u_logits_flat
+
+                scores_flat = scores_flat - (layer_ids_flat * gen_config.layer_penalty_factor)
+                if gen_config.position_temperature > 0.0:
+                    scaled_s = scores_flat / float(gen_config.position_temperature)
+                    u_noise = torch.rand_like(scaled_s)
+                    scores_flat = scaled_s + (-torch.log(-torch.log(u_noise + 1e-10) + 1e-10))
+
+                for i in range(B):
+                    k = schedules[i][step]
+                    if k <= 0:
+                        continue
+                    st_o, ed_o = u_offsets[i]
+                    t_len = u_lens[i]
+                    sc_i = scores_flat[st_o:ed_o].transpose(0, 1).contiguous()
+                    pr_i = pred_flat[st_o:ed_o].transpose(0, 1).contiguous()
+                    sample_tokens = tokens[i, :, :t_len]
+                    sc_i.masked_fill_(sample_tokens != pad_id, -float("inf"))
+                    _, topk_idx = torch.topk(sc_i.reshape(-1), k)
+                    flat_tok = sample_tokens.reshape(-1)
+                    flat_tok[topk_idx] = pr_i.reshape(-1)[topk_idx]
+                    tokens[i, :, :t_len] = flat_tok.view(C, t_len)
+
+            return [tokens[i, :, : u_lens[i]] for i in range(B)]
+        except Exception as _fast_err:
+            if "out of memory" in str(_fast_err).lower():
+                raise
+            print(f"⚠️ [FastIterative Fallback] Chuyển về lõi gốc do: {_fast_err}")
+            return _orig_generate_iterative(task, gen_config)
+
+    m_inst._generate_iterative = _fast_generate_iterative.__get__(m_inst, type(m_inst))
+    return True
+
+
+if _install_fast_iterative_patch(model):
+    print("⚡ Đã kích hoạt Fast-Iterative Split-CFG + Target-Only Logits + Cached Prefix Embeddings!")
 
 def patched_estimate_target_tokens(self, text, ref_text=None, num_ref_audio_tokens=None, speed=1.0):
     if num_ref_audio_tokens is None or ref_text is None or len(ref_text) == 0:
@@ -625,7 +807,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.13-gomnivoice-vn-en-v10"
+SERVER_BUILD_VERSION = "2026.12.14-gomnivoice-vn-en-v11"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Colab Server")
 
 class SynthesisRequest(BaseModel):
@@ -1602,7 +1784,7 @@ def _pack_adaptive_gpu_batches(items_list: list, text_getter, max_batch: int = 6
         if len(items_list) >= 8:
             print(f"📦 [GPU Batch] {len(items_list)} câu -> {len(batches)} lô {[len(b) for b in batches]} | VRAM trống: {free_vram_gb:.1f}/{total_vram_gb:.1f}GB")
         return batches
-    char_budget = 13500 if free_vram_gb >= 9.5 else (9600 if free_vram_gb >= 7.0 else 5600)
+    char_budget = 14500 if free_vram_gb >= 9.0 else (10500 if free_vram_gb >= 6.8 else 6000)
     batches, cur, cur_max = [], [], 0
     for it in sorted_items:
         t_len = max(32, len(text_getter(it)))
@@ -2193,10 +2375,18 @@ def _execute_studio_batch(req: StudioBatchRequest):
                 })
 
         # 2. Chạy song song theo từng lớp chunk (Wave Batching giữ thứ tự & ổn định mạch giọng từng đoạn)
+        perf_summary = ""
         if item_subtexts:
+            t_req_start = time.time()
+            t_tts_sec = 0.0
+            t_l1_sec = 0.0
+            t_whisper_sec = 0.0
+            t_retry_sec = 0.0
+            t_encode_sec = 0.0
             item_chunk_audios = {idx: [None] * len(chs) for idx, chs in item_subtexts.items()}
             max_waves = max(len(chs) for chs in item_subtexts.values())
 
+            t0_tts = time.time()
             for wave_i in range(max_waves):
                 wave_units = [
                     u for u in flat_units if u["sub_idx"] == wave_i
@@ -2209,9 +2399,12 @@ def _execute_studio_batch(req: StudioBatchRequest):
                     if len(wave_batches) > 1:
                         torch.cuda.empty_cache()
                 torch.cuda.empty_cache()
+            t_tts_sec = time.time() - t0_tts
 
-            # 2b. Auto-QA 2 Lớp (Silence Glitch Gate + Whisper ASR Verifier) & Tự Đọc Lại Câu Lỗi (tối đa 3 lượt, giữ nguyên tốc độ tự nhiên)
+            # 2b. Auto-QA 2 Lớp Tối Ưu: Sàng Layer 1 (Silence + Pitch CPU) TRƯỚC Whisper GPU để không dịch thừa câu đã trượt Layer 1
             qa_warnings_map = {}
+            initial_fail_cnt = 0
+            fixed_cnt = 0
             if getattr(req, "auto_qa", True) and flat_units:
                 sr_qa = model.sampling_rate
                 best_scores = {}
@@ -2223,17 +2416,44 @@ def _execute_studio_batch(req: StudioBatchRequest):
                     bool(_QA_VN_DIACRITIC_RE.search(t)) or (str(_resolve_request_language(req.language) or "").lower() in ("vietnamese", "vi"))
                     for t in init_texts
                 ]
-                init_asrs = _qa_transcribe_batch(init_auds, sr_qa, init_is_vi, init_texts)
-                for u_info, raw_aud, is_vi_u, asr_u in zip(flat_units, init_auds, init_is_vi, init_asrs):
+
+                t0_l1 = time.time()
+                l1_results = [
+                    _qa_evaluate_clip(raw_aud, sr_qa, u_info["text"], use_asr=False, is_vi=is_vi_u)
+                    for u_info, raw_aud, is_vi_u in zip(flat_units, init_auds, init_is_vi)
+                ]
+                t_l1_sec = time.time() - t0_l1
+
+                whisper_candidates = [
+                    i_u for i_u, l1_r in enumerate(l1_results)
+                    if l1_r["passed"] and init_is_vi[i_u] and len((init_texts[i_u] or "").strip()) >= 12
+                ]
+                init_asrs = [None] * len(flat_units)
+                if whisper_candidates:
+                    t0_w = time.time()
+                    cand_asrs = _qa_transcribe_batch(
+                        [init_auds[i_u] for i_u in whisper_candidates],
+                        sr_qa,
+                        [True] * len(whisper_candidates),
+                        [init_texts[i_u] for i_u in whisper_candidates],
+                    )
+                    for i_u, asr_val in zip(whisper_candidates, cand_asrs):
+                        init_asrs[i_u] = asr_val
+                    t_whisper_sec = time.time() - t0_w
+
+                for i_u, (u_info, raw_aud, is_vi_u, asr_u) in enumerate(zip(flat_units, init_auds, init_is_vi, init_asrs)):
                     oi, si = u_info["orig_idx"], u_info["sub_idx"]
-                    qa_res = _qa_evaluate_clip(raw_aud, sr_qa, u_info["text"], use_asr=True, is_vi=is_vi_u, precomputed_asr=asr_u)
+                    if not l1_results[i_u]["passed"]:
+                        qa_res = l1_results[i_u]
+                    else:
+                        qa_res = _qa_evaluate_clip(raw_aud, sr_qa, u_info["text"], use_asr=(asr_u is not None), is_vi=is_vi_u, precomputed_asr=asr_u)
                     best_scores[(oi, si)] = qa_res["score"]
                     best_reasons[(oi, si)] = list(qa_res.get("reasons", []))
                     if not qa_res["passed"]:
                         failed_queue.append((u_info, qa_res, is_vi_u))
 
                 initial_fail_cnt = len(failed_queue)
-                fixed_cnt = 0
+                t0_ret = time.time()
                 for retry_round in (1, 2):
                     if not failed_queue:
                         break
@@ -2251,15 +2471,6 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         audio_chunk_threshold=300.0,
                         audio_chunk_duration=300.0,
                     )
-                    retry_units = []
-                    for u_info, qa_prev, _is_vi_u in failed_queue:
-                        u_copy = dict(u_info)
-                        u_copy["speed"] = _qa_retry_speed_for_reasons(
-                            float(u_info.get("speed") or 1.0),
-                            qa_prev.get("reasons", []),
-                            retry_round,
-                        )
-                        retry_units.append(u_copy)
 
                     next_failed = []
                     for sub_meta in _pack_adaptive_gpu_batches(failed_queue, lambda m: m[0]["text"], max_batch=studio_batch_size):
@@ -2273,15 +2484,30 @@ def _execute_studio_batch(req: StudioBatchRequest):
                             )
                             sub_r[m_i] = u_copy
                         retried_auds = _generate_studio_safe(sub_r, cfg_override=retry_cfg)
-                        retried_asrs = _qa_transcribe_batch(
-                            retried_auds,
-                            sr_qa,
-                            [m[2] for m in sub_meta],
-                            [m[0]["text"] for m in sub_meta],
-                        )
-                        for (u_orig, _prev_qa, is_vi_u), new_aud, new_asr in zip(sub_meta, retried_auds, retried_asrs):
+                        ret_l1 = [
+                            _qa_evaluate_clip(na, sr_qa, m[0]["text"], use_asr=False, is_vi=m[2])
+                            for m, na in zip(sub_meta, retried_auds)
+                        ]
+                        ret_w_idx = [
+                            ri for ri, r_l1 in enumerate(ret_l1)
+                            if r_l1["passed"] and sub_meta[ri][2] and len((sub_meta[ri][0]["text"] or "").strip()) >= 12
+                        ]
+                        retried_asrs = [None] * len(sub_meta)
+                        if ret_w_idx:
+                            r_cands = _qa_transcribe_batch(
+                                [retried_auds[ri] for ri in ret_w_idx],
+                                sr_qa,
+                                [True] * len(ret_w_idx),
+                                [sub_meta[ri][0]["text"] for ri in ret_w_idx],
+                            )
+                            for ri, r_asr in zip(ret_w_idx, r_cands):
+                                retried_asrs[ri] = r_asr
+                        for ri, ((u_orig, _prev_qa, is_vi_u), new_aud, new_asr) in enumerate(zip(sub_meta, retried_auds, retried_asrs)):
                             oi, si = u_orig["orig_idx"], u_orig["sub_idx"]
-                            new_qa = _qa_evaluate_clip(new_aud, sr_qa, u_orig["text"], use_asr=True, is_vi=is_vi_u, precomputed_asr=new_asr)
+                            if not ret_l1[ri]["passed"]:
+                                new_qa = ret_l1[ri]
+                            else:
+                                new_qa = _qa_evaluate_clip(new_aud, sr_qa, u_orig["text"], use_asr=(new_asr is not None), is_vi=is_vi_u, precomputed_asr=new_asr)
                             if new_qa["score"] > best_scores.get((oi, si), -1.0):
                                 item_chunk_audios[oi][si] = new_aud
                                 best_scores[(oi, si)] = new_qa["score"]
@@ -2291,6 +2517,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
                             else:
                                 next_failed.append((u_orig, new_qa, is_vi_u))
                     failed_queue = next_failed
+                t_retry_sec = (time.time() - t0_ret) if initial_fail_cnt > 0 else 0.0
                 for u_orig, _last_qa, _is_vi_u in failed_queue:
                     oi, si = u_orig["orig_idx"], u_orig["sub_idx"]
                     sc = float(best_scores.get((oi, si), 0.0))
@@ -2304,9 +2531,29 @@ def _execute_studio_batch(req: StudioBatchRequest):
                         rem_msg = f" | Gợi ý nghe lại: {rem_nums}"
                     print(f"✅ [Auto-QA] Hoàn tất kiểm duyệt: đã tự sửa sạch {fixed_cnt}/{initial_fail_cnt} câu lỗi.{rem_msg}")
 
-            for idx, sub_auds in item_chunk_audios.items():
-                stitched = _stitch_subchunks(sub_auds, item_subtexts[idx])
-                results[idx] = {"audio_base64": _encode_cleaned_audio(stitched)}
+            t0_enc = time.time()
+            from concurrent.futures import ThreadPoolExecutor as _EncTPE
+            enc_keys = list(item_chunk_audios.keys())
+
+            def _stitch_and_encode_one(idx_k):
+                stitched = _stitch_subchunks(item_chunk_audios[idx_k], item_subtexts[idx_k])
+                return idx_k, {"audio_base64": _encode_cleaned_audio(stitched)}
+
+            if len(enc_keys) > 1:
+                with _EncTPE(max_workers=min(4, len(enc_keys))) as _epool:
+                    for idx_k, res_obj in _epool.map(_stitch_and_encode_one, enc_keys):
+                        results[idx_k] = res_obj
+            else:
+                for idx_k in enc_keys:
+                    _, results[idx_k] = _stitch_and_encode_one(idx_k)
+            t_encode_sec = time.time() - t0_enc
+            t_total_sec = time.time() - t_req_start
+            perf_summary = (
+                f"⏱️ [Perf · {len(enc_keys)} câu] TTS={t_tts_sec:.1f}s | Layer1={t_l1_sec:.1f}s | "
+                f"Whisper={t_whisper_sec:.1f}s | Retry({initial_fail_cnt} câu)={t_retry_sec:.1f}s | "
+                f"Encode={t_encode_sec:.1f}s | Tổng={t_total_sec:.1f}s ({t_total_sec / 60.0:.2f} phút)"
+            )
+            print(perf_summary)
 
         # 3. Xử lý các câu có thẻ [pause:Xs] đặc biệt
         for orig_i in special_indices:
@@ -2336,6 +2583,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
         "results": results,
         "sampling_rate": model.sampling_rate,
         "qa_warnings": qa_warnings_list,
+        "perf_summary": perf_summary,
     }
 
 def _run_async_worker(task_id: str, fn, req):

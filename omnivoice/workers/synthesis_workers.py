@@ -54,6 +54,7 @@ class SynthesisWorker(QThread):
         self.generated_records = []
         self.synced_srt_path = ""
         self.qa_warnings = []
+        self.perf_summaries = []
         self._is_running = True
 
     def stop(self):
@@ -279,6 +280,9 @@ class SynthesisWorker(QThread):
                     batch_outputs = self.colab_client.generate_studio_batch(
                         batch_items, voices_prompts, **self.kwargs
                     )
+                    perf_msg = str(getattr(self.colab_client, "last_batch_perf_summary", "") or "").strip()
+                    if perf_msg:
+                        self.perf_summaries.append(perf_msg)
                     batch_qa_warns = getattr(self.colab_client, "last_batch_qa_warnings", []) or []
                     for w_item in batch_qa_warns:
                         rel_idx = int(w_item.get("index", 0))

@@ -780,18 +780,26 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.13-gomnivoice-vn-en-v10")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.14-gomnivoice-vn-en-v11")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("_install_fast_iterative_patch", colab_src)
+        self.assertIn("_install_fast_iterative_patch", kaggle_src)
+        self.assertIn('attn_implementation="sdpa"', colab_src)
+        self.assertIn('attn_implementation="sdpa"', kaggle_src)
+        self.assertIn("whisper_candidates =", colab_src)
+        self.assertIn("whisper_candidates =", kaggle_src)
+        self.assertIn("perf_summary", colab_src)
+        self.assertIn("perf_summary", kaggle_src)
         self.assertIn("_AsrMemDataset", colab_src)
         self.assertIn("_AsrMemDataset", kaggle_src)
         self.assertIn("for cap in (64, 32, 16, 8):", colab_src)
         self.assertIn("for cap in (64, 32, 16, 8):", kaggle_src)
         self.assertIn("[Auto-QA Whisper] OOM", colab_src)
         self.assertIn("[Auto-QA Whisper] OOM", kaggle_src)
-        self.assertIn("char_budget = 13500", colab_src)
-        self.assertIn("char_budget = 13500", kaggle_src)
+        self.assertIn("char_budget = 14500", colab_src)
+        self.assertIn("char_budget = 14500", kaggle_src)
         self.assertIn("[GPU Batch]", colab_src)
         self.assertIn("[GPU Batch]", kaggle_src)
         self.assertIn("sau 10 lần thử.", colab_src)
@@ -1369,6 +1377,162 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
             self.assertEqual(dispatched_sizes, [93])
             self.assertEqual(len(wk.generated_files), 93)
             self.assertEqual(len(wk.generated_records), 93)
+
+    def test_v11_fast_iterative_patch_bit_exact_equivalence(self):
+        import ast
+        import math
+        import types
+        import pathlib
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from omnivoice.models.config import OmniVoiceGenerationConfig
+
+        # Extract the exact _install_fast_iterative_patch function from colab/colab_run_script.py
+        colab_src = pathlib.Path("colab/colab_run_script.py").read_text(encoding="utf-8")
+        clean_py = "\n".join(ln for ln in colab_src.splitlines() if not ln.lstrip().startswith("!"))
+        tree = ast.parse(clean_py)
+        fn_node = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_install_fast_iterative_patch"
+        )
+        ns = {"torch": torch}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<colab_patch>", "exec"), ns)
+        _install_fast_iterative_patch = ns["_install_fast_iterative_patch"]
+
+        # Extract exact upstream OmniVoice methods directly from omnivoice/models/omnivoice.py (no heavy transformers stub conflict)
+        ov_src = pathlib.Path("omnivoice/models/omnivoice.py").read_text(encoding="utf-8")
+        ov_tree = ast.parse(ov_src)
+        ov_cls = next(n for n in ov_tree.body if isinstance(n, ast.ClassDef) and n.name == "OmniVoice")
+        wanted_funcs = {"_get_time_steps", "_gumbel_sample", "_filter_top_k"}
+        wanted_methods = {"_prepare_embed_inputs", "_generate_iterative", "_predict_tokens_with_scoring"}
+        ov_nodes = [n for n in ov_tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_funcs]
+        ov_nodes += [n for n in ov_cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
+        ov_ns = {
+            "torch": torch,
+            "F": F,
+            "math": math,
+            "List": list,
+            "GenerationTask": object,
+            "OmniVoiceGenerationConfig": OmniVoiceGenerationConfig,
+            "logger": types.SimpleNamespace(debug=lambda *a, **k: None),
+        }
+        exec(compile(ast.Module(body=ov_nodes, type_ignores=[]), "<ov_ref>", "exec"), ov_ns)
+
+        # Deterministic tiny OmniVoice-compatible model with real masked self-attention
+        torch.manual_seed(42)
+        C, V, H = 4, 32, 16
+        pad_id = V - 1
+
+        class _TinyLLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q = nn.Linear(H, H, bias=False)
+                self.k = nn.Linear(H, H, bias=False)
+                self.v = nn.Linear(H, H, bias=False)
+                self.seen_shapes = []
+
+            def forward(self, inputs_embeds, attention_mask=None, return_dict=True, position_ids=None):
+                self.seen_shapes.append(tuple(inputs_embeds.shape))
+                Q = self.q(inputs_embeds)
+                K = self.k(inputs_embeds)
+                Val = self.v(inputs_embeds)
+                scores = torch.matmul(Q, K.transpose(-2, -1)) / (H ** 0.5)
+                if attention_mask is not None:
+                    scores = scores.masked_fill(~attention_mask[:, 0, :, :], -1e9)
+                attn = F.softmax(scores, dim=-1)
+                return (torch.matmul(attn, Val),)
+
+        class _DummyOmniVoice(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = types.SimpleNamespace(
+                    num_audio_codebook=C,
+                    audio_vocab_size=V,
+                    audio_mask_id=pad_id,
+                )
+                self.device = torch.device("cpu")
+                self.llm = _TinyLLM()
+                self.text_emb = nn.Embedding(64, H)
+                self.audio_embeddings = nn.Embedding(C * V, H)
+                self.register_buffer("codebook_layer_offsets", torch.arange(C) * V)
+                self.audio_heads = nn.Linear(H, C * V, bias=False)
+
+            def get_input_embeddings(self):
+                return self.text_emb
+
+            def _prepare_embed_inputs(self, input_ids, audio_mask):
+                return ov_ns["_prepare_embed_inputs"](self, input_ids, audio_mask)
+
+            def _predict_tokens_with_scoring(self, c_logits, u_logits, gen_config):
+                return ov_ns["_predict_tokens_with_scoring"](self, c_logits, u_logits, gen_config)
+
+            def _prepare_inference_inputs(self, text, target_len, ref_text, ref_audio_tokens, lang, instruct, denoise):
+                prefix_len = len(text) + (ref_audio_tokens.size(-1) if ref_audio_tokens is not None else 0)
+                total = prefix_len + target_len
+                ids = torch.full((1, C, total), pad_id, dtype=torch.long)
+                for p in range(len(text)):
+                    ids[:, :, p] = (ord(text[p]) % 50) + 1
+                if ref_audio_tokens is not None:
+                    ids[:, :, len(text):prefix_len] = ref_audio_tokens.unsqueeze(0)
+                amask = torch.zeros((1, total), dtype=torch.bool)
+                amask[:, len(text):] = True
+                return {"input_ids": ids, "audio_mask": amask}
+
+            def forward(self, input_ids, audio_mask, attention_mask=None):
+                emb = self._prepare_embed_inputs(input_ids, audio_mask)
+                h = self.llm(inputs_embeds=emb, attention_mask=attention_mask, return_dict=True)[0]
+                B_f, S_f, _ = h.shape
+                logits = self.audio_heads(h).view(B_f, S_f, C, V).permute(0, 2, 1, 3)
+                return types.SimpleNamespace(logits=logits)
+
+        m = _DummyOmniVoice()
+        m._generate_iterative = ov_ns["_generate_iterative"].__get__(m, _DummyOmniVoice)
+        task = types.SimpleNamespace(
+            batch_size=3,
+            texts=["hello", "world-extra", "hi"],
+            target_lens=[6, 9, 4],
+            ref_texts=["r", "r", "r"],
+            ref_audio_tokens=[torch.randint(0, V - 2, (C, 8)) for _ in range(3)],
+            langs=["en", "en", "en"],
+            instructs=[None, None, None],
+        )
+        cfg = OmniVoiceGenerationConfig(
+            num_step=5,
+            guidance_scale=2.0,
+            t_shift=0.1,
+            layer_penalty_factor=5.0,
+            class_temperature=0.0,
+            position_temperature=0.0,
+            denoise=True,
+        )
+
+        with torch.inference_mode():
+            orig_out = m._generate_iterative(task, cfg)
+
+        # Install v11 fast iterative patch and verify bit-exact equivalence + tighter uncond sequence length
+        m.llm.seen_shapes.clear()
+        head_token_counts = []
+        m.audio_heads.register_forward_hook(lambda _mod, inp, _out: head_token_counts.append(inp[0].shape[0]))
+        self.assertTrue(_install_fast_iterative_patch(m))
+
+        with torch.inference_mode():
+            fast_out = m._generate_iterative(task, cfg)
+
+        self.assertEqual(len(orig_out), len(fast_out))
+        for i, (o_t, f_t) in enumerate(zip(orig_out, fast_out)):
+            self.assertTrue(
+                torch.equal(o_t, f_t),
+                f"Mismatch on item {i}: orig={o_t} vs fast={f_t}",
+            )
+
+        # Confirm split-CFG ran uncond at compact max_u_len=9 instead of max_c_len=28!
+        uncond_seq_lens = [sh[1] for sh in m.llm.seen_shapes[1::2]]
+        cond_seq_lens = [sh[1] for sh in m.llm.seen_shapes[0::2]]
+        self.assertTrue(all(u == 9 for u in uncond_seq_lens), f"Expected uncond len 9, got {uncond_seq_lens}")
+        self.assertTrue(all(c == 28 for c in cond_seq_lens), f"Expected cond len 28, got {cond_seq_lens}")
+        # Confirm audio_heads only projected target tokens (sum(u_lens)=19) per pass instead of 3*28=84!
+        self.assertTrue(all(cnt == 19 for cnt in head_token_counts), f"Expected 19 target tokens per head pass, got {head_token_counts}")
 
 
 if __name__ == "__main__":

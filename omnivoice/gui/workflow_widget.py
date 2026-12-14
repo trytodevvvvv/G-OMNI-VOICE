@@ -1421,6 +1421,8 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
                     self.last_output_path = gen_files[0]
 
                 if hasattr(self, "synth_worker"):
+                    for _pm in (getattr(self.synth_worker, "perf_summaries", []) or []):
+                        self.log(_pm)
                     self._update_qa_review_from_worker(self.synth_worker, master_wav_path=out_file)
 
                 if gen_files and out_file:
