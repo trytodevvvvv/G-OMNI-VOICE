@@ -780,10 +780,18 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.14-gomnivoice-vn-en-v11")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.15-gomnivoice-vn-en-v12")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("def _start_ssh_fallback_tunnel", colab_src)
+        self.assertIn("def _start_ssh_fallback_tunnel", kaggle_src)
+        self.assertIn("def _start_public_tunnel", colab_src)
+        self.assertIn("def _start_public_tunnel", kaggle_src)
+        self.assertIn("nokey@localhost.run", colab_src)
+        self.assertIn("nokey@localhost.run", kaggle_src)
+        self.assertIn('h_data.get("status") == "ready"', colab_src)
+        self.assertIn('h_data.get("status") == "ready"', kaggle_src)
         self.assertIn("_install_fast_iterative_patch", colab_src)
         self.assertIn("_install_fast_iterative_patch", kaggle_src)
         self.assertIn('attn_implementation="sdpa"', colab_src)
@@ -802,8 +810,8 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertIn("char_budget = 14500", kaggle_src)
         self.assertIn("[GPU Batch]", colab_src)
         self.assertIn("[GPU Batch]", kaggle_src)
-        self.assertIn("sau 10 lần thử.", colab_src)
-        self.assertIn("sau 10 lần thử.", kaggle_src)
+        self.assertIn("sau 10 lần thử Cloudflare + 3 kênh dự phòng", colab_src)
+        self.assertIn("sau 10 lần thử Cloudflare + 3 kênh dự phòng", kaggle_src)
         self.assertIn("429 Too Many Requests từ Cloudflare", colab_src)
         self.assertIn("429 Too Many Requests từ Cloudflare", kaggle_src)
         self.assertIn("min_gap_s: float = 0.33", colab_src)
@@ -1533,6 +1541,43 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertTrue(all(c == 28 for c in cond_seq_lens), f"Expected cond len 28, got {cond_seq_lens}")
         # Confirm audio_heads only projected target tokens (sum(u_lens)=19) per pass instead of 3*28=84!
         self.assertTrue(all(cnt == 19 for cnt in head_token_counts), f"Expected 19 target tokens per head pass, got {head_token_counts}")
+
+    def test_v12_tunnel_rejects_nxdomain_and_falls_back_to_ssh(self):
+        import ast
+        import pathlib
+        from omnivoice.utils.colab_client import ColabClient
+
+        colab_src = pathlib.Path("colab/colab_run_script.py").read_text(encoding="utf-8")
+        clean_py = "\n".join(ln for ln in colab_src.splitlines() if not ln.lstrip().startswith("!"))
+        tree = ast.parse(clean_py)
+        fn_node = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_start_public_tunnel"
+        )
+        calls = []
+
+        def _fake_cf(port, protocols=None, verify_wait_s=25.0):
+            calls.append(("cf", len(protocols or [])))
+            return None, None  # Simulate Cloudflare NXDOMAIN / 429 failure
+
+        def _fake_ssh(port):
+            calls.append(("ssh", port))
+            return "dummy_proc", "https://demo-live.lhr.life", "localhost.run"
+
+        ns = {
+            "_start_cloudflare_tunnel": _fake_cf,
+            "_start_ssh_fallback_tunnel": _fake_ssh,
+        }
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<tunnel_test>", "exec"), ns)
+        proc, url, prov = ns["_start_public_tunnel"](8000)
+        self.assertEqual((proc, url, prov), ("dummy_proc", "https://demo-live.lhr.life", "localhost.run"))
+        self.assertEqual(calls, [("cf", 4), ("ssh", 8000)])
+
+        # Verify Desktop client supports fallback tunnel URLs and adds Pinggy header only when needed
+        c_lhr = ColabClient("https://demo-live.lhr.life")
+        self.assertIsNone(c_lhr._tunnel_headers())
+        c_pinggy = ColabClient("https://abc123.a.free.pinggy.link")
+        self.assertEqual(c_pinggy._tunnel_headers(), {"X-Pinggy-No-Screen": "1"})
 
 
 if __name__ == "__main__":

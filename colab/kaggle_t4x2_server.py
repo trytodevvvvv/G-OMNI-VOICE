@@ -822,7 +822,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.14-gomnivoice-vn-en-v11"
+SERVER_BUILD_VERSION = "2026.12.15-gomnivoice-vn-en-v12"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -3278,7 +3278,67 @@ for _ in range(20):
     except Exception:
         pass
 
-def _start_cloudflare_tunnel(port: int):
+def _terminate_tunnel_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _wait_for_tunnel_ready(url: str, max_wait_s: float = 25.0, proc=None) -> bool:
+    """Xác thực thực tế bản ghi DNS (1.1.1.1 + dns.google) VÀ phản hồi JSON /health == ready trước khi chấp nhận link."""
+    import json as _json
+    import urllib.parse as _up
+    host = _up.urlparse(url).hostname
+    deadline = time.time() + max_wait_s
+    time.sleep(1.8)
+    doh_urls = (
+        f"https://1.1.1.1/dns-query?name={host}&type=A",
+        f"https://dns.google/resolve?name={host}&type=A",
+    ) if host else ()
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        dns_ready = False
+        for d_url in doh_urls:
+            try:
+                doh_req = urllib.request.Request(d_url, headers={"Accept": "application/dns-json"})
+                with urllib.request.urlopen(doh_req, timeout=3) as dr:
+                    if dr.status == 200:
+                        payload = _json.loads(dr.read().decode("utf-8", errors="ignore"))
+                        if any(ans.get("type") in (1, 5, 28) for ans in (payload.get("Answer") or [])):
+                            dns_ready = True
+                            break
+            except Exception:
+                continue
+        if dns_ready:
+            try:
+                h_req = urllib.request.Request(
+                    f"{url}/health",
+                    headers={
+                        "X-Pinggy-No-Screen": "1",
+                        "User-Agent": "G-OmniVoice-HealthCheck/1.0",
+                    },
+                )
+                with urllib.request.urlopen(h_req, timeout=5) as hr:
+                    if hr.status == 200:
+                        h_data = _json.loads(hr.read().decode("utf-8", errors="ignore"))
+                        if isinstance(h_data, dict) and h_data.get("status") == "ready":
+                            return True
+            except Exception:
+                pass
+        time.sleep(1.5)
+    return False
+
+
+def _start_cloudflare_tunnel(port: int, protocols=None, verify_wait_s: float = 25.0):
     cf_bin = shutil.which("cloudflared")
     if not cf_bin:
         print("ℹ️ Không tìm thấy cloudflared, đang tải trực tiếp binary dự phòng...")
@@ -3293,8 +3353,10 @@ def _start_cloudflare_tunnel(port: int):
             print(f"❌ Không thể tải cloudflared: {dl_err}")
             return None, None
 
-    protocols = ["http2", "http2", "auto", "http2", "quic", "auto", "http2", "auto", "quic", "auto"]
+    if protocols is None:
+        protocols = ["http2", "http2", "auto", "quic"]
     url_pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    nxdomain_failures = 0
 
     for attempt_idx, proto in enumerate(protocols, start=1):
         try:
@@ -3325,7 +3387,7 @@ def _start_cloudflare_tunnel(port: int):
         )
 
         found_url = None
-        for _ in range(90):  # Chờ tối đa 45 giây mỗi lần thử
+        for _ in range(70):  # Chờ tối đa 35 giây để nhận URL từ log
             time.sleep(0.5)
             for _lf in ("cloudflare.log", "cloudflare_stderr.log"):
                 if os.path.exists(_lf):
@@ -3348,17 +3410,17 @@ def _start_cloudflare_tunnel(port: int):
             pass
 
         if found_url:
-            return proc, found_url
-
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=3)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            print(f"⏳ Đang kiểm tra DNS sống & /health cho {found_url} (tối đa {int(verify_wait_s)}s)...")
+            if _wait_for_tunnel_ready(found_url, max_wait_s=verify_wait_s, proc=proc):
+                return proc, found_url
+            nxdomain_failures += 1
+            print(f"⚠️ Link Cloudflare '{found_url}' bị NXDOMAIN / chưa phản hồi /health -> hủy link hỏng!")
+            _terminate_tunnel_proc(proc)
+            if nxdomain_failures >= 2:
+                print("⚠️ Cloudflare Quick Tunnel (trycloudflare.com) đang bị lỗi phát hành DNS liên tiếp -> chuyển sang đường hầm dự phòng!")
+                break
+        else:
+            _terminate_tunnel_proc(proc)
 
         if attempt_idx < len(protocols):
             is_rate_limited = False
@@ -3373,63 +3435,148 @@ def _start_cloudflare_tunnel(port: int):
                     except Exception:
                         pass
             if is_rate_limited:
-                wait_s = min(30, 6 + (attempt_idx - 1) * 4) + (attempt_idx % 3)
+                wait_s = min(20, 6 + (attempt_idx - 1) * 4) + (attempt_idx % 3)
                 print(f"⚠️ Lần {attempt_idx}/{len(protocols)} gặp giới hạn 429 Too Many Requests từ Cloudflare, chờ {wait_s} giây để hạ tải rồi thử lại...")
             else:
-                wait_s = 4 if attempt_idx <= 3 else 6
-                print(f"⚠️ Lần {attempt_idx}/{len(protocols)} chưa lấy được link Cloudflare, đang thử lại sau {wait_s} giây...")
+                wait_s = 3
+                print(f"⚠️ Lần {attempt_idx}/{len(protocols)} chưa lấy được link Cloudflare sống, đang thử lại sau {wait_s} giây...")
             time.sleep(wait_s)
 
     return None, None
 
-def _wait_for_tunnel_ready(url: str, max_wait_s: float = 15.0) -> bool:
-    """Chờ Cloudflare Edge kích hoạt xong bản ghi DNS và định tuyến /health trước khi hiển thị link."""
-    import json as _json
-    import urllib.parse as _up
-    host = _up.urlparse(url).hostname
-    deadline = time.time() + max_wait_s
-    time.sleep(2.0)
-    while time.time() < deadline:
-        dns_ready = False
-        if host:
+
+def _start_ssh_fallback_tunnel(port: int):
+    """Đường hầm HTTPS dự phòng 0 cần tài khoản / 0 token qua SSH (localhost.run -> serveo.net -> pinggy.io)."""
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        print("⚠️ Không tìm thấy lệnh ssh cho đường hầm dự phòng.")
+        return None, None, ""
+
+    providers = [
+        (
+            "localhost.run",
+            [
+                ssh_bin, "-T",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=6",
+                "-o", "ConnectTimeout=12",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R", f"80:127.0.0.1:{port}",
+                "nokey@localhost.run",
+            ],
+            re.compile(r"https://[a-zA-Z0-9-]+\.lhr\.life"),
+        ),
+        (
+            "serveo.net",
+            [
+                ssh_bin, "-T",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=6",
+                "-o", "ConnectTimeout=12",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R", f"80:127.0.0.1:{port}",
+                "serveo.net",
+            ],
+            re.compile(r"https://[a-zA-Z0-9-]+\.(?:serveo\.net|serveousercontent\.com)"),
+        ),
+        (
+            "pinggy.io",
+            [
+                ssh_bin, "-T", "-p", "443",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=6",
+                "-o", "ConnectTimeout=12",
+                "-o", "ExitOnForwardFailure=yes",
+                f"-R0:127.0.0.1:{port}",
+                "a.pinggy.io",
+            ],
+            re.compile(r"https://[a-zA-Z0-9-]+\.a\.free\.pinggy\.link"),
+        ),
+    ]
+
+    for prov_name, cmd, url_re in providers:
+        log_path = f"fallback_{prov_name.replace('.', '_')}.log"
+        if os.path.exists(log_path):
             try:
-                doh_req = urllib.request.Request(
-                    f"https://dns.google/resolve?name={host}&type=A",
-                    headers={"Accept": "application/dns-json"},
-                )
-                with urllib.request.urlopen(doh_req, timeout=3) as dr:
-                    if dr.status == 200:
-                        payload = _json.loads(dr.read().decode("utf-8", errors="ignore"))
-                        dns_ready = any(ans.get("type") == 1 for ans in (payload.get("Answer") or []))
-            except Exception:
-                dns_ready = False
-        if dns_ready:
-            try:
-                with urllib.request.urlopen(f"{url}/health", timeout=4) as hr:
-                    if hr.status == 200:
-                        return True
+                os.remove(log_path)
             except Exception:
                 pass
-        time.sleep(1.5)
-    return False
+        print(f"🔄 Đang khởi tạo đường hầm HTTPS dự phòng ({prov_name})...")
+        lf = open(log_path, "w", encoding="utf-8", errors="ignore")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
+        found_url = None
+        for _ in range(40):  # Chờ tối đa 20 giây để nhận link
+            time.sleep(0.5)
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as rf:
+                    matches = url_re.findall(rf.read())
+                    if matches:
+                        found_url = matches[0]
+                        break
+            except Exception:
+                pass
+            if proc.poll() is not None:
+                break
+
+        if found_url:
+            print(f"⏳ Đang xác thực DNS & /health cho link dự phòng {found_url}...")
+            if _wait_for_tunnel_ready(found_url, max_wait_s=20.0, proc=proc):
+                proc._keep_log = lf
+                return proc, found_url, prov_name
+            print(f"⚠️ Link dự phòng '{found_url}' ({prov_name}) chưa phản hồi /health -> thử kênh khác...")
+        _terminate_tunnel_proc(proc)
+        try:
+            lf.close()
+        except Exception:
+            pass
+
+    return None, None, ""
 
 
-tunnel_proc, public_url = _start_cloudflare_tunnel(API_PORT)
+def _start_public_tunnel(port: int):
+    """Khởi tạo đường hầm HTTPS công khai đã xác thực sống 100% (/health == ready): Cloudflare -> SSH Fallbacks -> Cloudflare đợt 2."""
+    proc, url = _start_cloudflare_tunnel(port, protocols=["http2", "http2", "auto", "quic"], verify_wait_s=25.0)
+    if url:
+        return proc, url, "Cloudflare"
+
+    proc, url, prov = _start_ssh_fallback_tunnel(port)
+    if url:
+        return proc, url, prov
+
+    print("🔄 Đang thử lại Cloudflare Tunnel đợt cuối (6 lượt giãn nhịp)...")
+    proc, url = _start_cloudflare_tunnel(port, protocols=["http2", "auto", "quic", "http2", "auto", "auto"], verify_wait_s=28.0)
+    if url:
+        return proc, url, "Cloudflare"
+
+    return None, None, ""
+
+
+tunnel_proc, public_url, tunnel_provider = _start_public_tunnel(API_PORT)
 
 if public_url:
-    print("⏳ Đang kiểm tra đồng bộ DNS & đường hầm Cloudflare Edge trước khi xuất link...")
-    _wait_for_tunnel_ready(public_url, max_wait_s=15.0)
     print("\n" + "=" * 65)
-    print(f"🚀 ĐÃ KHỞI ĐỘNG G-OMNIVOICE KAGGLE GPU SERVER THÀNH CÔNG ({len(MODELS)}x GPU · g-group-ai-lab/g-omnivoice)!")
+    print(f"🚀 ĐÃ KHỞI ĐỘNG G-OMNIVOICE KAGGLE GPU SERVER THÀNH CÔNG [{tunnel_provider}] ({len(MODELS)}x GPU · g-group-ai-lab/g-omnivoice)!")
     print(f"👉 DÁN LINK NÀY VÀO TOOL DESKTOP: {public_url}")
     print("=" * 65 + "\n")
+    print("✅ Đường hầm đã vượt qua kiểm tra DNS sống & /health == 200 OK.")
     print("⏳ Server đang chạy ngầm... Giữ tab Kaggle mở để sử dụng GPU.")
     try:
         tunnel_proc.wait()
     except KeyboardInterrupt:
         print("Đã dừng server.")
 else:
-    print("❌ Lỗi: Không thể lấy được link Cloudflare sau 10 lần thử.")
+    print("❌ Lỗi: Không thể khởi tạo đường hầm công khai sống sau 10 lần thử Cloudflare + 3 kênh dự phòng (localhost.run / serveo / pinggy).")
     print("📋 Chi tiết log Cloudflare (20 dòng cuối):")
     _has_log = False
     for _lf in ("cloudflare.log", "cloudflare_stderr.log"):
@@ -3446,4 +3593,4 @@ else:
                 pass
     if not _has_log:
         print("(Không ghi nhận được log từ tiến trình cloudflared)")
-    print("💡 Gợi ý: Nếu log báo '429 Too Many Requests' hoặc lỗi kết nối, hãy bật 'Session options -> Factory reset' trên Kaggle để đổi máy ảo mới rồi chạy lại.")
+    print("💡 Gợi ý: Nếu Cloudflare đang báo '429 Too Many Requests' hoặc NXDOMAIN trên IP Kaggle này, hãy bật 'Session options -> Factory reset' trên Kaggle để đổi máy ảo mới rồi chạy lại.")

@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.14-gomnivoice-vn-en-v11"
+EXPECTED_SERVER_VERSION = "2026.12.15-gomnivoice-vn-en-v12"
 _NON_VERBAL_MTIME = 0.0
 
 
@@ -101,7 +101,15 @@ def _ensure_doh_urllib3_hook():
                     or "getaddrinfo" in str(exc).lower()
                     or "nameresolution" in str(exc).lower()
                 )
-                is_managed = host_l.endswith(".trycloudflare.com") or (host_l in _MANAGED_DOH_HOSTS)
+                _managed_suffixes = (
+                    ".trycloudflare.com",
+                    ".lhr.life",
+                    ".serveo.net",
+                    ".serveousercontent.com",
+                    ".pinggy.link",
+                    ".pinggy.online",
+                )
+                is_managed = host_l.endswith(_managed_suffixes) or (host_l in _MANAGED_DOH_HOSTS)
                 if not (is_dns_err and is_managed):
                     raise
 
@@ -259,6 +267,12 @@ class ColabClient:
             _DOH_TLS.in_doh_lookup = False
         return ""
 
+    def _tunnel_headers(self):
+        """Tự động bổ sung header vượt màn hình chờ nếu đang kết nối qua kênh dự phòng Pinggy."""
+        if "pinggy." in (self.base_url or "").lower():
+            return {"X-Pinggy-No-Screen": "1"}
+        return None
+
     def is_configured(self) -> bool:
         return bool(self.base_url)
 
@@ -291,7 +305,11 @@ class ColabClient:
             for attempt in range(max_attempts):
                 _DOH_TLS.rotate_offset = attempt
                 try:
-                    response = requests.get(health_url, timeout=timeout)
+                    t_hdrs = self._tunnel_headers()
+                    if t_hdrs:
+                        response = requests.get(health_url, headers=t_hdrs, timeout=timeout)
+                    else:
+                        response = requests.get(health_url, timeout=timeout)
                     if response.status_code == 200:
                         return response.json()
                     raise ConnectionError(self.format_colab_http_error(response.status_code, response.text))
@@ -809,7 +827,8 @@ class ColabClient:
         server_supports_studio_batch = True
 
         try:
-            resp = requests.post(submit_url, json=payload, timeout=20)
+            t_hdrs = self._tunnel_headers()
+            resp = requests.post(submit_url, json=payload, headers=t_hdrs, timeout=20) if t_hdrs else requests.post(submit_url, json=payload, timeout=20)
             if resp.status_code == 404:
                 server_supports_studio_batch = False
             elif resp.status_code == 200:
@@ -819,7 +838,7 @@ class ColabClient:
                 while time.time() - start_time < 3600:
                     time.sleep(0.35)
                     try:
-                        poll_resp = requests.get(status_url, timeout=120)
+                        poll_resp = requests.get(status_url, headers=t_hdrs, timeout=120) if t_hdrs else requests.get(status_url, timeout=120)
                         if poll_resp.status_code == 200:
                             data = poll_resp.json()
                             status = data.get("status")

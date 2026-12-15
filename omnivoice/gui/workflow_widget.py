@@ -355,7 +355,7 @@ class WorkflowWidget(QWidget, VoiceCloneTabMixin, VoiceSrtTabMixin, PodcastTabMi
         colab_row.addWidget(lbl_url)
 
         self.txt_colab_url = QLineEdit()
-        self.txt_colab_url.setPlaceholderText("Dán link Cloudflare Tunnel (https://xxxx-xxxx.trycloudflare.com)")
+        self.txt_colab_url.setPlaceholderText("Dán link Colab/Kaggle Tunnel (trycloudflare.com / lhr.life / serveo...)")
         self.txt_colab_url.setText(self.colab_url)
         self.txt_colab_url.returnPressed.connect(self.connect_colab)
         colab_row.addWidget(self.txt_colab_url, stretch=1)
