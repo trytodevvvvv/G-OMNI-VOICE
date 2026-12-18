@@ -553,7 +553,7 @@ def _apply_model_patches(m_inst):
             mid_sents = max(0, len(_split_into_sentences(target_text)) - 1)
             clause_cnt = sum(1 for c in target_text if c in ",;:—–")
             word_cnt = len(re.findall(r"[0-9A-Za-zÀ-ỹ]+", target_text))
-            end_pad = 0.0 if word_cnt <= 11 else 0.02
+            end_pad = 0.08 if word_cnt <= 6 else (0.0 if word_cnt <= 11 else 0.02)
             est_duration += (mid_sents * 0.15) + (clause_cnt * 0.03) + end_pad
         return est_duration
 
@@ -822,7 +822,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.15-gomnivoice-vn-en-v12"
+SERVER_BUILD_VERSION = "2026.12.19-gomnivoice-vn-en-v13"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Kaggle Server")
 
 class SynthesisRequest(BaseModel):
@@ -1098,6 +1098,16 @@ def _clean_lead_in_audio(
     if fade_len > 0:
         ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
         trimmed[..., :fade_len] *= ramp
+
+    # Nếu câu bắt đầu sát 0.00s (< 35ms), chèn đệm im lặng mượt 35ms để không bị gắt/cụt đầu trên CapCut
+    min_lead_samples = int(min(pre_buffer_s, 0.035) * sr)
+    remaining_lead = speech_start_sample - cut_idx
+    if remaining_lead < min_lead_samples:
+        pad_n = min_lead_samples - remaining_lead
+        if trimmed.ndim == 1:
+            trimmed = np.concatenate([np.zeros(pad_n, dtype=trimmed.dtype), trimmed])
+        else:
+            trimmed = np.concatenate([np.zeros((trimmed.shape[0], pad_n), dtype=trimmed.dtype), trimmed], axis=-1)
 
     return trimmed
 
@@ -1720,6 +1730,7 @@ _SMART_FOREIGN_HINT_RE = re.compile(
     r"mp|nd|nt|rk|rt|rs|rb|rc|rd|rp|ld|lt|lv|ls|lm|ln|lp|lb|lk|rv|rg|rn|rm))"
 )
 _SMART_VN_SAFE_PLAIN = {
+    "ai", "va",
     "anh", "em", "con", "cha", "me", "ong", "ba", "co", "chu", "bac", "nam", "nu",
     "ngay", "thang", "dem", "sang", "trua", "chieu", "toi", "nay", "mai", "qua", "sau",
     "truoc", "trong", "ngoai", "tren", "duoi", "giua", "ben", "cho", "den", "tu", "tai",
@@ -2366,11 +2377,24 @@ def _execute_studio_batch(req: StudioBatchRequest):
             speeds = [u["speed"] for u in sub_units]
             instructs = [u["instruct"] for u in sub_units]
             resolved_st_lang = _resolve_request_language(req.language)
+            eff_cfg = cfg_override if cfg_override is not None else gen_config
+            if cfg_override is None and texts and all(len(t) <= 45 for t in texts) and float(eff_cfg.position_temperature) > 1.15:
+                eff_cfg = OmniVoiceGenerationConfig(
+                    num_step=eff_cfg.num_step,
+                    guidance_scale=eff_cfg.guidance_scale,
+                    t_shift=eff_cfg.t_shift,
+                    layer_penalty_factor=eff_cfg.layer_penalty_factor,
+                    class_temperature=eff_cfg.class_temperature,
+                    position_temperature=1.15,
+                    denoise=eff_cfg.denoise,
+                    audio_chunk_threshold=eff_cfg.audio_chunk_threshold,
+                    audio_chunk_duration=eff_cfg.audio_chunk_duration,
+                )
             call_kwargs = {
                 "text": texts,
                 "voice_clone_prompt": prompts,
                 "speed": speeds,
-                "generation_config": cfg_override if cfg_override is not None else gen_config,
+                "generation_config": eff_cfg,
                 "language": [_smart_chunk_language(t, resolved_st_lang) for t in texts],
             }
             if any(x is not None for x in instructs):

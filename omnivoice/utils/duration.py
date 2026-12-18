@@ -331,7 +331,7 @@ class RuleDurationEstimator:
             mid_sents = max(0, len(sent_parts) - 1)
             clause_cnt = sum(1 for c in target_text if c in ",;:—–、，；：")
             word_cnt = len(re.findall(r"[0-9A-Za-zÀ-ỹ]+", target_text))
-            end_pad = 0.0 if word_cnt <= 11 else 0.02
+            end_pad = 0.08 if word_cnt <= 6 else (0.0 if word_cnt <= 11 else 0.02)
             estimated_duration += (mid_sents * 0.15) + (clause_cnt * 0.03) + end_pad
 
         if low_threshold is not None and estimated_duration < low_threshold:

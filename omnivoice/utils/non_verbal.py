@@ -271,6 +271,7 @@ DEFAULT_PRONUNCIATION_LEXICON: Dict[str, str] = {
     "CLB": "câu lạc bộ",
     "ĐTQG": "đội tuyển quốc gia",
     "ĐTVN": "đội tuyển Việt Nam",
+    "VAR": "va",
     "euro": "ơ-rô",
     "Schalke 04": "Schalke không bốn",
 
@@ -361,7 +362,7 @@ _SCORE_NUM_MAP: Dict[int, str] = {
 _U_TEAM_PATTERN = re.compile(r"(?<![^\W_])[Uu]-?(1[2-9]|2[0-3])(?![^\W_])")
 _GROUP_LETTER_PATTERN = re.compile(r"(?<![^\W_])([Bb]ảng)\s+([A-L])(?![^\W_])")
 _DATE_HYPHEN_PATTERN = re.compile(
-    r"(?i)(?<![^\W_])(ngày|đêm|sáng|chiều|tối|hôm)\s+(\d{1,2})\s*[-/]\s*(\d{1,2})(?![\d\-/])"
+    r"(?i)(?<![^\W_])(ngày|đêm|sáng|chiều|tối|hôm)\s+(\d{1,2})\s*[-–/]\s*(\d{1,2})(?![\d\-–/])"
 )
 _SINGLE_DAY_DATE_PATTERN = re.compile(
     r"(?i)(?<![^\W_])(ngày|đêm|sáng|chiều|tối|hôm)\s+0?([1-9]|10)\s+(tháng)\b"
@@ -374,8 +375,21 @@ _INVERTED_MATCH_CLOCK_PATTERN = re.compile(
 )
 _ST_PROPER_PREFIX_PATTERN = re.compile(r"\bSt\.?\s+([A-Z][a-z]{2,})")
 _ADDED_TIME_PATTERN = re.compile(r"(?<![\d])\b(45|90|105|120)\s*\+\s*(\d{1,2})\b(?![\d])")
-_FORMATION_PATTERN = re.compile(r"(?<![\d\-/])\b([3-5])-([1-5])-([1-5])(?:-([1-3]))?\b(?![\d\-/])")
-_SCORELINE_PATTERN = re.compile(r"(?<![\d\-/])\b(\d{1,2})-(\d{1,2})\b(?![\d\-/]|\.\d)")
+_FORMATION_PATTERN = re.compile(r"(?<![\d\-–/])\b([3-5])[-–]([1-5])[-–]([1-5])(?:[-–]([1-3]))?\b(?![\d\-–/])")
+_SCORELINE_PATTERN = re.compile(r"(?<![\d\-–/])\b(\d{1,2})\s*[-–]\s*(\d{1,2})\b(?![\d\-–/]|\.\d)")
+_VAR_TOKEN_PATTERN = re.compile(r"(?<![^\W_])(?:VAR|Var|var)(?![^\W_])")
+_UPPER_AI_TOKEN_PATTERN = re.compile(r"(?<![^\W_])AI(?![^\W_])")
+_AI_TECH_PRE_RE = re.compile(
+    r"(?i)(?:công\s+nghệ|trí\s+tuệ(?:\s+nhân\s+tạo)?|nhân\s+tạo|hệ\s+thống|mô\s+hình|"
+    r"siêu\s+máy\s+tính|phần\s+mềm|ứng\s+dụng|công\s+cụ|thuật\s+toán|nền\s+tảng|"
+    r"dữ\s+liệu|camera|cảm\s+biến|chip|model|bot|giọng|video|ảnh|hình\s+ảnh)\s+$"
+)
+_AI_VN_PRONOUN_PRE_RE = re.compile(
+    r"(?i)(?:không|chẳng|chả|chưa|bất\s+cứ|bất\s+kỳ|một|liệu)\s+$"
+)
+_AI_VN_PRONOUN_POST_RE = re.compile(
+    r"(?i)^\s*(?:ngờ|nấy|đó|cũng|dám|thèm|xứng\s+đáng|xứng|biết\s+được)\b"
+)
 _NON_SCORE_PRE_WORDS = re.compile(r"(?i)(?:từ|khoảng|tầm|cỡ|chừng|ngày|tháng|năm|giai\s+đoạn)\s+$")
 _NON_SCORE_POST_WORDS = re.compile(
     r"(?i)^\s*(?:ngày|tháng|năm|giờ|phút|giây|tuần|lần|người|tuổi|km|m|kg|triệu|tỷ|nghìn|ngàn)\b"
@@ -549,6 +563,28 @@ def normalize_vietnamese_sports_and_text(text: str) -> str:
 
     # Khử dấu ngoại lai trên tên riêng đa âm tiết chưa có trong từ điển (Roméo -> Romeo, Sangaré -> Sangare)
     result = _strip_foreign_multisyllable_accents(result)
+
+    # 0b. Chuẩn hóa VAR/var -> 'va' và phân biệt thông minh 'ai' (đại từ tiếng Việt) vs 'AI' (Trí tuệ nhân tạo -> 'ây ai')
+    result = _VAR_TOKEN_PATTERN.sub("va", result)
+
+    def _repl_upper_ai(m: re.Match) -> str:
+        start, end = m.span()
+        before = result[max(0, start - 36):start]
+        after = result[end:min(len(result), end + 28)]
+        if _AI_TECH_PRE_RE.search(before):
+            return "ây ai"
+        if _AI_VN_PRONOUN_PRE_RE.search(before) or _AI_VN_PRONOUN_POST_RE.search(after):
+            return "ai"
+        prev_words = re.findall(r"[A-Za-zÀ-ỹ]+", before)
+        next_words = re.findall(r"[A-Za-zÀ-ỹ]+", after)
+        prev_w = prev_words[-1] if prev_words else ""
+        next_w = next_words[0] if next_words else ""
+        if (len(prev_w) >= 2 and prev_w.isupper()) and (len(next_w) >= 2 and next_w.isupper()):
+            return "ai"
+        at_sentence_start = not before.strip() or before.rstrip()[-1] in ".!?…\n:"
+        return "Ây ai" if at_sentence_start else "ây ai"
+
+    result = _UPPER_AI_TOKEN_PATTERN.sub(_repl_upper_ai, result)
 
     # 1. Đội tuyển trẻ U12..U23
     def _repl_u_team(m: re.Match) -> str:

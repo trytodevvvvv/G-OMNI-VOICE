@@ -306,6 +306,8 @@ _FOREIGN_DIACRITIC_RE = re.compile(r"[ñÑçÇćĆčČšŠžŽłŁøØğĞüÜö
 
 # Dấu sắc/huyền/mũ Latin trên từ đa âm tiết ngoại ngữ (Roméo, Sangaré, Estêvão...)
 _LATIN_ACCENT_MULTISYLLABLE_RE = re.compile(r"[áéíóúÁÉÍÓÚàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛãõÃÕ]")
+_VOWEL_CLUSTER_RE = re.compile(r"(?i)[aeiouyàáâãäåèéêëìíîïòóôõöøùúûüýÿ]+")
+_FOREIGN_ONLY_FINAL_RE = re.compile(r"(?i)[bdfklqrsvxz]$")
 
 # Dấu hiệu từ tiếng Anh/châu Âu nằm trong câu tiếng Việt (để router chọn chế độ song ngữ)
 _FOREIGN_EMBEDDED_HINT_RE = re.compile(
@@ -317,6 +319,7 @@ _FOREIGN_EMBEDDED_HINT_RE = re.compile(
 
 # Từ tiếng Việt không dấu phổ biến (tránh nhận nhầm thành từ tiếng Anh khi phân loại)
 _VN_UNACCENTED_SAFE = {
+    "ai", "va",
     "anh", "em", "con", "cha", "me", "ong", "ba", "co", "chu", "bac",
     "nam", "nu", "nguoi", "nha", "xe", "duong", "pho", "thanh", "tinh",
     "ngay", "thang", "dem", "sang", "trua", "chieu", "toi", "nay", "mai",
@@ -420,8 +423,15 @@ def normalize_oov_european_token(word: str) -> str:
     if has_foreign_diac:
         res = res.translate(_DIRECT_CHAR_MAP)
 
-    # 2. Khử dấu trọng âm Latin còn lại trên tên riêng đa âm tiết (é, á, í, ó, ú, ü, ö, ä...)
-    if has_foreign_diac or (has_latin_accent and len(res) >= 5):
+    # 2. Khử dấu trọng âm Latin CHỈ trên tên riêng ngoại lai đa âm tiết (Roméo, Sangaré, Estêvão...)
+    # hoặc từ kết thúc bằng phụ âm ngoại lai (Raúl, Martínez...).
+    # Bảo toàn 100% từ đơn âm tiết tiếng Việt viết hoa đầu câu (Không, Giành, Nguyên, Chính, Tháng, Thành, Hoàng, Phòng...).
+    is_foreign_multisyllable = (
+        has_foreign_diac
+        or bool(_FOREIGN_ONLY_FINAL_RE.search(res))
+        or len(_VOWEL_CLUSTER_RE.findall(res)) >= 2
+    )
+    if has_foreign_diac or (has_latin_accent and len(res) >= 5 and is_foreign_multisyllable):
         res = _strip_latin_combining_marks(res)
 
     # 3. Các mẫu cụm chữ châu Âu đặc trưng (chỉ áp dụng cho tên riêng viết hoa >= 5 ký tự)

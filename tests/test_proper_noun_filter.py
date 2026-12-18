@@ -71,9 +71,16 @@ class TestProperNounFilterAndRouter(unittest.TestCase):
         self.assertEqual(normalize_oov_european_token("Gonçalo"), "Gonsalo")
         self.assertEqual(normalize_oov_european_token("School"), "School")
         self.assertEqual(normalize_oov_european_token("Schedule"), "Schedule")
-        # Tuyệt đối không chạm từ tiếng Việt có dấu đặc thù
-        for vi_word in ("Nguyễn", "Trần", "Quảng", "chiến", "phán", "đội", "trận"):
+        # Tuyệt đối không chạm từ tiếng Việt có dấu đặc thù hoặc từ đơn âm tiết viết hoa đầu câu
+        for vi_word in (
+            "Nguyễn", "Trần", "Quảng", "chiến", "phán", "đội", "trận",
+            "Không", "Giành", "Nguyên", "Chính", "Tháng", "Thành", "Hoàng", "Phòng",
+        ):
             self.assertEqual(normalize_oov_european_token(vi_word), vi_word)
+        # Câu thuần Việt chứa 'va' / 'ai' giữ vi_pure -> language='Vietnamese'
+        vi_va_ai = "Không ai ngờ trọng tài kiểm tra va rất kỹ ở phút cuối."
+        self.assertEqual(classify_segment_language(vi_va_ai)[0], "vi_pure")
+        self.assertEqual(resolve_smart_tts_language(vi_va_ai, "Auto"), "Vietnamese")
 
     def test_custom_lexicon_and_inline_override_win_over_auto_filter(self):
         custom = {

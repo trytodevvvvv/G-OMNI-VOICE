@@ -107,7 +107,7 @@ class TestNonVerbal(unittest.TestCase):
         processed = preprocess_script_for_tts(sample, language=None)
         self.assertIn("Manchester United dưới thời Mauricio Pochettino", processed)
         self.assertIn("Amine Gweeri và Andoni Iraola", processed)
-        self.assertIn("Enzo Maresca đòi Pro Ref phát băng ghi âm VAR trận hòa Arsenal hai đều", processed)
+        self.assertIn("Enzo Maresca đòi Pro Ref phát băng ghi âm va trận hòa Arsenal hai đều", processed)
         self.assertIn("Old Trafford và Emirates", processed)
         self.assertIn("Bayern Munich gặp SC Paderborn vừa thắng Shalke tám một", processed)
         self.assertIn("thắng bốn hai ở AFC Champions League", processed)
@@ -265,6 +265,46 @@ class TestNonVerbal(unittest.TestCase):
         # 2. Explicit English language setting even if text contains numbers/loanwords
         explicit_en = preprocess_script_for_tts("Manchester United 3-0 Liverpool", language="English")
         self.assertEqual(explicit_en, "Manchester United 3-0 Liverpool")
+
+    def test_v13_var_to_va_ai_disambiguation_endash_scores_and_initial_vn_diacritics(self):
+        # 1. Capitalized Vietnamese sentence-initial words MUST keep all Vietnamese diacritics (no 'Khong'/'Gianh'/'Chinh'/'Nguyen')
+        s_vi_caps = (
+            "Không ai ngờ tập thể này lại thắng. Giành cú ăn ba lịch sử! "
+            "Nguyên nhân là gì? Chính Sneijder cũng bất ngờ. Tháng tư Thành Hoàng Phòng."
+        )
+        out_caps = preprocess_script_for_tts(s_vi_caps, language="Auto")
+        for kept in ("Không ai ngờ", "Giành cú ăn ba", "Nguyên nhân", "Chính Sneijder", "Tháng tư", "Thành", "Hoàng", "Phòng"):
+            self.assertIn(kept, out_caps)
+        for bad in ("Khong ", "Gianh ", "Nguyen ", "Chinh ", "Thang "):
+            self.assertNotIn(bad, out_caps)
+
+        # 2. VAR / var -> Vietnamese 'va' (while Vardy / Alvaro remain intact)
+        s_var = "Trọng tài kiểm tra VAR rất kỹ, công nghệ var từ chối bàn thắng của Jamie Vardy và Alvaro."
+        out_var = preprocess_script_for_tts(s_var, language="Auto")
+        self.assertIn("kiểm tra va rất kỹ", out_var)
+        self.assertIn("công nghệ va từ chối", out_var)
+        self.assertIn("Jamie Vardy", out_var)
+        self.assertIn("Alvaro", out_var)
+        self.assertNotIn("VAR", out_var)
+
+        # 3. Smart AI vs Vietnamese pronoun 'ai'
+        self.assertIn("Không ai ngờ", preprocess_script_for_tts("Không ai ngờ điều này.", language="Auto"))
+        self.assertIn("ai xứng đáng", preprocess_script_for_tts("Còn bạn, ai xứng đáng hơn?", language="Auto"))
+        self.assertIn("Ai cũng biết", preprocess_script_for_tts("Ai cũng biết Messi giỏi.", language="Auto"))
+        self.assertIn("KHÔNG ai NGỜ", preprocess_script_for_tts("KHÔNG AI NGỜ U23 VIỆT NAM VÀO CHUNG KẾT", language="Auto"))
+        self.assertIn("trí tuệ nhân tạo ây ai", preprocess_script_for_tts("Công nghệ trí tuệ nhân tạo AI đang bùng nổ.", language="Auto"))
+        self.assertIn("CÔNG NGHỆ ây ai", preprocess_script_for_tts("CÔNG NGHỆ AI THAY ĐỔI BÓNG ĐÁ", language="Auto"))
+        self.assertIn("Ây ai đã dự đoán", preprocess_script_for_tts("AI đã dự đoán đội vô địch.", language="Auto"))
+        self.assertIn("Hệ thống ây ai và va", preprocess_script_for_tts("Hệ thống AI và VAR hỗ trợ trọng tài.", language="Auto"))
+
+        # 4. En-dash scorelines (1–2, 2–2, 4–3, 1–1) normalize cleanly without leftover '–'
+        s_dash = "Đội thua sát nút 1–2, sau đó hòa Qatar 2–2, thắng luân lưu 4–3 và gỡ hòa 1–1."
+        out_dash = preprocess_script_for_tts(s_dash, language="Auto")
+        self.assertIn("thua sát nút một hai", out_dash)
+        self.assertIn("hòa Qatar hai đều", out_dash)
+        self.assertIn("thắng luân lưu bốn ba", out_dash)
+        self.assertIn("gỡ hòa một đều", out_dash)
+        self.assertNotIn("–", out_dash)
 
 
 if __name__ == "__main__":
