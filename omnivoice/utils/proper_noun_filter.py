@@ -257,8 +257,6 @@ EUROPEAN_PROPER_NOUN_RESPELLING: Dict[str, str] = {
     "Bryan Mbeumo": "Bryan Mboomo",
     "Mbeumo": "Mboomo",
     "Bournemouth": "Bournmoth",
-    "Tottenham Hotspur": "Tottnum Hotspur",
-    "Tottenham": "Tottnum",
     "Derby": "Darby",
     "Hugo Larsson": "Hugo Larson",
     "Larsson": "Larson",

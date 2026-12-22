@@ -226,23 +226,24 @@ class TestAutoQA(unittest.TestCase):
         from omnivoice.utils.proper_noun_filter import classify_segment_language
         from omnivoice.utils.duration import RuleDurationEstimator
 
-        # 1. English-native respelling for irregular UK names (Tottenham -> Tottnum, Derby -> Darby, St -> Saint)
+        # 1. English-native respelling for irregular UK names (Derby -> Darby, St -> Saint; Tottenham preserved cleanly in v14)
         sample = (
             "Derby Bắc London lần thứ 200, Arsenal hòa Tottenham 1-1 ngay tại St James' Park "
             "đúng giây thứ 87 phút 49 đầy khó tin."
         )
         out = preprocess_script_for_tts(sample, language="Vietnamese")
         self.assertIn("Darby", out)
-        self.assertIn("Tottnum", out)
+        self.assertIn("Tottenham", out)
+        self.assertNotIn("Tottnum", out)
         self.assertIn("Saint James' Park", out)
         self.assertIn("phút tám mươi bảy giây bốn mươi chín", out)
         self.assertNotIn("giây thứ tám mươi bảy phút", out)
 
-        # Smart Auto Language Router still detects Tottnum & Darby as mixed VN+EN
-        seg_type, foreign = classify_segment_language("Trận Darby gặp Tottnum rất hấp dẫn.")
+        # Smart Auto Language Router still detects Tottenham & Darby as mixed VN+EN
+        seg_type, foreign = classify_segment_language("Trận Darby gặp Tottenham rất hấp dẫn.")
         self.assertEqual(seg_type, "vi_en_mixed")
         self.assertIn("Darby", foreign)
-        self.assertIn("Tottnum", foreign)
+        self.assertIn("Tottenham", foreign)
 
         # 2. Short 3s reference audio with extra silence cannot skew duration via overly low speed_factor
         est = RuleDurationEstimator()
@@ -316,6 +317,30 @@ class TestAutoQA(unittest.TestCase):
             natural_wav, sr, "Với lực lượng hiện tại, Manchester United tự tin bước vào trận đấu."
         )
         self.assertTrue(r_breath["passed"], f"Natural 0.27s breath gap should pass: {r_breath}")
+
+    def test_v14_count_aware_hundreds_and_19xx_year_integrity(self):
+        # 1. Multi-year sentence where ONE year swallows 'chín trăm' (1936 -> 'một nghìn ba mươi sáu') MUST fail
+        exp_multi = (
+            "Ở mùa một nghìn chín trăm ba mươi, một nghìn chín trăm ba mươi mốt "
+            "và một nghìn chín trăm ba mươi sáu, một nghìn chín trăm ba mươi bảy, họ đều xuống hạng."
+        )
+        asr_swallowed_word = (
+            "ở mùa 1930 1931 và một nghìn ba mươi sáu 1937 họ đều xuống hạng"
+        )
+        r_sw = score_asr_transcript(exp_multi, asr_swallowed_word)
+        self.assertFalse(r_sw["passed"], f"Swallowed 'chín trăm' must be caught: {r_sw}")
+        self.assertIn("missing_hundred_tram", r_sw["reasons"])
+
+        # 2. Digit-form swallowed 1936 -> 1036 MUST also be caught by garbled_year(19xx)
+        asr_swallowed_digit = "ở mùa 1930 1931 và 1036 1937 họ đều xuống hạng"
+        r_dig = score_asr_transcript(exp_multi, asr_swallowed_digit)
+        self.assertFalse(r_dig["passed"], f"1936 -> 1036 must be caught: {r_dig}")
+        self.assertIn("garbled_year(19xx)", r_dig["reasons"])
+
+        # 3. Clean multi-year transcript passes cleanly
+        asr_clean = "ở mùa 1930 1931 và 1936 1937 họ đều xuống hạng"
+        r_ok = score_asr_transcript(exp_multi, asr_clean)
+        self.assertTrue(r_ok["passed"], f"Clean multi-year ASR must pass: {r_ok}")
 
 
 if __name__ == "__main__":

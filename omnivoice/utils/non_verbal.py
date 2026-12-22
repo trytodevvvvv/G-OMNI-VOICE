@@ -396,6 +396,7 @@ _NON_SCORE_POST_WORDS = re.compile(
 )
 _BRACKET_TAG_PATTERN = re.compile(r"\[[^\[\]\r\n]+\]")
 _DOT_THOUSANDS_PATTERN = re.compile(r"(?<![\w.,])([1-9]\d{0,2})\.(\d{3})(?![\w.,])")
+_DOT_DECIMAL_PATTERN = re.compile(r"(?<![\w.,])(\d{1,3})\.(\d{1,2})(?![\w,]|\.\d)")
 _DECIMAL_PERCENT_PATTERN = re.compile(r"(?<!\d)(\d{1,4}),(\d{1,2})\s*(?:%|phần\s+trăm\b)")
 _DECIMAL_NUMBER_PATTERN = re.compile(r"(?<!\d)(\d{1,4}),(\d{1,2})(?!\d)")
 _PERCENT_INT_PATTERN = re.compile(r"(?<!\d)(\d{1,4})\s*%")
@@ -523,7 +524,7 @@ def _vn_int_to_words(n: int) -> str:
     return f"{base} {_vn_under_1000(rem)}"
 
 
-def _vn_decimal_to_words(int_str: str, frac_str: str) -> str:
+def _vn_decimal_to_words(int_str: str, frac_str: str, sep_word: str = "phẩy") -> str:
     int_word = _vn_int_to_words(int(int_str))
     if len(frac_str) == 1:
         frac_word = _VN_DIGITS[int(frac_str)]
@@ -531,7 +532,16 @@ def _vn_decimal_to_words(int_str: str, frac_str: str) -> str:
         frac_word = _vn_under_100(int(frac_str))
     else:
         frac_word = " ".join(_VN_DIGITS[int(ch)] for ch in frac_str)
-    return f"{int_word} phẩy {frac_word}"
+    return f"{int_word} {sep_word} {frac_word}"
+
+
+def _capitalize_if_sentence_start(word: str, full_text: str, start_idx: int) -> str:
+    if not word:
+        return word
+    prefix = full_text[:start_idx].rstrip()
+    if not prefix or prefix[-1] in ".!?…\n":
+        return word[0].upper() + word[1:]
+    return word
 
 
 def normalize_vietnamese_sports_and_text(text: str) -> str:
@@ -680,7 +690,21 @@ def normalize_vietnamese_sports_and_text(text: str) -> str:
 
     # 6. Số hàng nghìn phân cách bằng dấu chấm trong tiếng Việt (1.000 -> một nghìn, 100.000 -> một trăm nghìn)
     result = _DOT_THOUSANDS_PATTERN.sub(
-        lambda m: _vn_int_to_words(int(m.group(1)) * 1000 + int(m.group(2))),
+        lambda m: _capitalize_if_sentence_start(
+            _vn_int_to_words(int(m.group(1)) * 1000 + int(m.group(2))),
+            result,
+            m.start(),
+        ),
+        result,
+    )
+
+    # 6b. Số phiên bản / thập phân dấu chấm kiểu quốc tế (Forward 4.0 -> bốn chấm không, Web 3.0 -> ba chấm không)
+    result = _DOT_DECIMAL_PATTERN.sub(
+        lambda m: _capitalize_if_sentence_start(
+            _vn_decimal_to_words(m.group(1), m.group(2), sep_word="chấm"),
+            result,
+            m.start(),
+        ),
         result,
     )
 
@@ -698,24 +722,38 @@ def normalize_vietnamese_sports_and_text(text: str) -> str:
         result,
     )
 
-    # 8. Khoảng năm mùa giải (2026-2027 -> hai nghìn không trăm hai mươi sáu đến hai nghìn không trăm hai mươi bảy)
-    result = _YEAR_RANGE_PATTERN.sub(
-        lambda m: f"{_vn_int_to_words(int(m.group(1)))} đến {_vn_int_to_words(int(m.group(2)))}",
-        result,
-    )
+    # 8. Khoảng năm mùa giải thông minh:
+    #    - Mùa giải liền kề YYYY-(YYYY+1) (2009-2010, 1936-1937, 2026-2027) -> nhịp phẩy mềm
+    #      tránh lặp 2-3 chữ 'đến' chồng chéo (vd: 'từ 2009-2010 đến 2017-2018', 'từ đầu mùa 2026-2027 đến nay').
+    #    - Khoảng nhiều năm thực sự (2027-2030, 2010-2018) -> giữ chữ 'đến'.
+    def _repl_year_range(m: re.Match) -> str:
+        y1 = int(m.group(1))
+        y2 = int(m.group(2))
+        w1 = _capitalize_if_sentence_start(_vn_int_to_words(y1), result, m.start())
+        w2 = _vn_int_to_words(y2)
+        if y2 == y1 + 1:
+            return f"{w1}, {w2}"
+        return f"{w1} đến {w2}"
+
+    result = _YEAR_RANGE_PATTERN.sub(_repl_year_range, result)
 
     # 9. 'tháng 4' -> 'tháng tư' chuẩn tiếng Việt
     result = _MONTH_FOUR_PATTERN.sub(lambda m: f"{m.group(1)} tư", result)
 
-    # 10. Số nguyên nhiều chữ số (10..999999) và chữ số đơn còn lại (0..9)
+    # 10. Số nguyên nhiều chữ số (10..999999) và chữ số đơn còn lại (0..9) — tự viết hoa khi đứng đầu câu
     result = _MULTI_DIGIT_INT_PATTERN.sub(
-        lambda m: _vn_int_to_words(int(m.group(1))),
+        lambda m: _capitalize_if_sentence_start(_vn_int_to_words(int(m.group(1))), result, m.start()),
         result,
     )
     result = _SINGLE_DIGIT_PATTERN.sub(
-        lambda m: _VN_DIGITS[int(m.group(1))],
+        lambda m: _capitalize_if_sentence_start(_VN_DIGITS[int(m.group(1))], result, m.start()),
         result,
     )
+
+    # 11. Chuẩn hóa dấu gạch ngang dài '—' giữa câu thành dấu phẩy nghỉ êm (tránh ngắt chết & dính chữ '—tác giả')
+    if "—" in result:
+        result = re.sub(r"(?<=\S)\s*—\s*(?=\S)", ", ", result)
+        result = re.sub(r",\s*,+", ", ", result)
 
     for idx, orig_tag in enumerate(protected_tags):
         result = result.replace(f"__NVTAG_{idx}__", orig_tag)

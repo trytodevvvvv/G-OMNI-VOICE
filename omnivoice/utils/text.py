@@ -86,7 +86,8 @@ def _needs_space(a: str, b: str) -> bool:
     c2 = b[0]
 
     # Dấu câu toàn giác CJK (tiếng Trung/tiếng Nhật) đã có độ rộng khoảng cách tự nhiên
-    fullwidth_cjk_punct = set("。，、！？：；（）「」『』【】《》〈〉〔〕“”‘’—–…·～")
+    # Lưu ý: KHÔNG đưa '—' / '–' vào đây để tránh dính chữ tiếng Việt (vd: 'Martin Palermo —tác giả')
+    fullwidth_cjk_punct = set("。，、！？：；（）「」『』【】《》〈〉〔〕“”‘’…·～")
     if c1 in fullwidth_cjk_punct or c2 in fullwidth_cjk_punct:
         return False
 
@@ -155,15 +156,30 @@ def _split_into_sentences(text: str) -> List[str]:
                     else:
                         curr_str = "".join(current).strip()
                         if curr_str:
-                            last_w = curr_str.split()[-1].lower()
+                            words_so_far = curr_str.split()
+                            orig_last_w = words_so_far[-1]
+                            last_w = orig_last_w.lower()
+                            prev_tok_lower = (
+                                words_so_far[-2].strip(",.;:!?\"'()").lower()
+                                if len(words_so_far) >= 2
+                                else ""
+                            )
                             # Từ viết tắt liệt kê cuối danh sách (v.v., etc.) khi theo sau bởi chữ hoa là dấu ngắt câu mới
                             if last_w in ("etc.", "v.v.", "vv."):
                                 is_abbrev = False
                             # Quy tắc 3: Nằm trong từ điển viết tắt (Dr., Mr., etc.)
                             elif last_w in ABBREVIATIONS:
                                 is_abbrev = True
-                            # Quy tắc 4: Chữ cái lót tên riêng viết tắt (e.g. 'F.' trong 'John F. Kennedy')
-                            elif len(last_w) == 2 and last_w[0].isalpha() and last_w[1] == '.':
+                            # Quy tắc 4: Chữ cái lót tên riêng viết tắt phương Tây (e.g. 'F.' trong 'John F. Kennedy')
+                            # Chỉ áp dụng cho chữ cái ASCII in hoa thuần (A-Z) và không đứng sau từ tiếng Việt / giải đấu
+                            # (tránh nhận nhầm 'Đông Nam Á.', 'châu Á.', 'nước Ý.', 'Serie A.', 'bảng A.', 'chú ý.')
+                            elif (
+                                len(orig_last_w) == 2
+                                and orig_last_w[0].isascii()
+                                and orig_last_w[0].isupper()
+                                and orig_last_w[1] == "."
+                                and prev_tok_lower not in _VN_NON_INITIAL_PREV_WORDS
+                            ):
                                 is_abbrev = True
                             # Quy tắc 5: Từ viết tắt có dấu chấm (e.g. 'u.s.' hoặc 'd.c.' hoặc 'ph.d.')
                             elif re.match(r"^([a-z]+\.){2,}$", last_w):
@@ -206,14 +222,30 @@ ENGLISH_CONJUNCTIONS = [
 ]
 
 
+# Các từ đứng trước chữ cái đơn (vd: 'Đông Nam Á.', 'Serie A.', 'bảng B.') xác nhận đó KHÔNG phải tên lót viết tắt kiểu 'John F. Kennedy'
+_VN_NON_INITIAL_PREV_WORDS = {
+    "châu", "nam", "bắc", "đông", "tây", "nước", "tuyển", "đội", "bảng", "hạng", "nhóm",
+    "serie", "như", "chú", "đúng", "vừa", "theo", "tại", "ở", "của", "về", "sang", "tới",
+    "đến", "khu", "vùng", "lô", "cổng", "tòa", "nhà", "phòng", "lớp", "số", "mục", "phần",
+    "cỡ", "loại", "hình", "chữ", "điểm", "góc", "mặt", "bên", "phía", "nhánh", "cánh",
+    "cấp", "bậc", "đợt", "ca", "kỳ", "mùa", "giải", "vòng", "trận",
+}
+
+# Các từ thuộc chuỗi số/năm tiếng Việt — khóa nguyên tử khi tách vế dài để TUYỆT ĐỐI không cắt đôi con số (vd: 'hai nghìn không | trăm mười bảy')
+_VN_NUMBER_CHAIN_WORDS = {
+    "từ", "đến", "tới", "một", "mốt", "hai", "ba", "bốn", "tư", "năm", "lăm",
+    "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh", "lẻ", "trăm", "nghìn",
+    "ngàn", "triệu", "tỷ", "tỉ", "phẩy", "chấm", "không", "ngày", "tháng", "mùng",
+}
+
 # Các từ không được nằm chơ vơ ở cuối mảnh khi buộc phải ngắt vế câu quá dài theo khoảng trắng
 # (tránh cắt đôi cụm 'ngày sáu tháng | mười hai', 'toàn văn phán | quyết', 'cầu thủ | dự bị', 'một | đều', 'cựu | giám đốc')
 _NO_DANGLING_END_WORDS = {
     "ngày", "tháng", "năm", "phút", "giây", "giờ", "vòng", "hạng", "bảng", "mùa", "lần", "thứ",
     "mùng", "số", "của", "và", "với", "tại", "trong", "trên", "dưới", "cho", "từ", "đến", "tới",
     "khi", "để", "là", "bị", "được", "đã", "đang", "sẽ", "vẫn", "cũng", "chỉ", "các", "những",
-    "một", "hai", "ba", "bốn", "tư", "lăm", "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh",
-    "trăm", "nghìn", "ngàn", "triệu", "tỷ", "phẩy", "không",
+    "một", "mốt", "hai", "ba", "bốn", "tư", "năm", "lăm", "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh", "lẻ",
+    "trăm", "nghìn", "ngàn", "triệu", "tỷ", "tỉ", "phẩy", "chấm", "không",
     "ngoại", "câu", "lạc", "huấn", "luyện", "đội", "thủ", "trung", "tiền", "hậu", "giám", "chủ",
     "toàn", "văn", "phán", "cầu", "dự", "hòa", "đánh", "giải", "bóng", "chiến", "phản", "kháng",
     "cựu", "chấn", "gân", "hợp", "đồng", "công", "bố", "trọng", "kết", "ngả", "bàn", "siêu",
@@ -287,12 +319,20 @@ def _split_oversized_clause_smart(cl_str: str, chunk_len: int) -> List[str]:
                     break
             if not cur_w_chunk:
                 continue
-            # Nếu chưa hết câu và từ cuối bị chơ vơ (vd: 'ngày sáu tháng | mười hai'), lùi lại 1–4 từ về ranh giới tự nhiên
+            # Nếu chưa hết câu và từ cuối bị chơ vơ (vd: 'ngày sáu tháng | mười hai' hoặc cắt đôi chuỗi năm 'hai nghìn không | trăm mười bảy'),
+            # lùi về ranh giới tự nhiên; riêng chuỗi từ số tiếng Việt cho phép lùi sâu tới 40 từ để bảo toàn nguyên khối con số
             if idx_w < total_w and len(cur_w_chunk) > 3:
                 backsteps = 0
-                while len(cur_w_chunk) > 3 and backsteps < 8:
+                while len(cur_w_chunk) > 3:
                     tail_clean = cur_w_chunk[-1].strip(",.;:!?\"'()").lower()
-                    if tail_clean in _NO_DANGLING_END_WORDS:
+                    next_clean = words[idx_w].strip(",.;:!?\"'()").lower() if idx_w < total_w else ""
+                    in_num_chain = (tail_clean in _VN_NUMBER_CHAIN_WORDS) or (
+                        next_clean in ("trăm", "nghìn", "ngàn", "mươi", "linh", "lẻ", "mốt", "lăm", "tư", "phẩy", "chấm")
+                    )
+                    max_back = 40 if in_num_chain else 8
+                    if backsteps >= max_back:
+                        break
+                    if tail_clean in _NO_DANGLING_END_WORDS or in_num_chain:
                         cur_w_chunk.pop()
                         idx_w -= 1
                         backsteps += 1

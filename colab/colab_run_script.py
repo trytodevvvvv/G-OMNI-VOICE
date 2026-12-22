@@ -108,15 +108,29 @@ def _split_into_sentences(text: str) -> List[str]:
                     else:
                         curr_str = "".join(current).strip()
                         if curr_str:
-                            last_w = curr_str.split()[-1].lower()
+                            words_so_far = curr_str.split()
+                            orig_last_w = words_so_far[-1]
+                            last_w = orig_last_w.lower()
+                            prev_tok_lower = (
+                                words_so_far[-2].strip(",.;:!?\"'()").lower()
+                                if len(words_so_far) >= 2
+                                else ""
+                            )
                             # Từ viết tắt liệt kê cuối danh sách (v.v., etc.) khi theo sau bởi chữ hoa là dấu ngắt câu mới
                             if last_w in ("etc.", "v.v.", "vv."):
                                 is_abbrev = False
                             # Quy tắc 3: Nằm trong từ điển viết tắt (Dr., Mr., etc.)
                             elif last_w in ABBREVIATIONS:
                                 is_abbrev = True
-                            # Quy tắc 4: Chữ cái lót tên riêng viết tắt (e.g. 'F.' trong 'John F. Kennedy')
-                            elif len(last_w) == 2 and last_w[0].isalpha() and last_w[1] == '.':
+                            # Quy tắc 4: Chữ cái lót tên riêng viết tắt phương Tây (e.g. 'F.' trong 'John F. Kennedy')
+                            # Chỉ áp dụng cho ASCII in hoa thuần (A-Z), KHÔNG nhận nhầm 'Đông Nam Á.', 'nước Ý.', 'Serie A.'
+                            elif (
+                                len(orig_last_w) == 2
+                                and orig_last_w[0].isascii()
+                                and orig_last_w[0].isupper()
+                                and orig_last_w[1] == "."
+                                and prev_tok_lower not in _VN_NON_INITIAL_PREV_WORDS
+                            ):
                                 is_abbrev = True
                             # Quy tắc 5: Từ viết tắt có dấu chấm (e.g. 'u.s.' hoặc 'd.c.' hoặc 'ph.d.')
                             elif re.match(r"^([a-z]+\.){2,}$", last_w):
@@ -156,12 +170,26 @@ ENGLISH_CONJUNCTIONS = [
     "wherever", "whether"
 ]
 
+_VN_NON_INITIAL_PREV_WORDS = {
+    "châu", "nam", "bắc", "đông", "tây", "nước", "tuyển", "đội", "bảng", "hạng", "nhóm",
+    "serie", "như", "chú", "đúng", "vừa", "theo", "tại", "ở", "của", "về", "sang", "tới",
+    "đến", "khu", "vùng", "lô", "cổng", "tòa", "nhà", "phòng", "lớp", "số", "mục", "phần",
+    "cỡ", "loại", "hình", "chữ", "điểm", "góc", "mặt", "bên", "phía", "nhánh", "cánh",
+    "cấp", "bậc", "đợt", "ca", "kỳ", "mùa", "giải", "vòng", "trận",
+}
+
+_VN_NUMBER_CHAIN_WORDS = {
+    "từ", "đến", "tới", "một", "mốt", "hai", "ba", "bốn", "tư", "năm", "lăm",
+    "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh", "lẻ", "trăm", "nghìn",
+    "ngàn", "triệu", "tỷ", "tỉ", "phẩy", "chấm", "không", "ngày", "tháng", "mùng",
+}
+
 _NO_DANGLING_END_WORDS = {
     "ngày", "tháng", "năm", "phút", "giây", "giờ", "vòng", "hạng", "bảng", "mùa", "lần", "thứ",
     "mùng", "số", "của", "và", "với", "tại", "trong", "trên", "dưới", "cho", "từ", "đến", "tới",
     "khi", "để", "là", "bị", "được", "đã", "đang", "sẽ", "vẫn", "cũng", "chỉ", "các", "những",
-    "một", "hai", "ba", "bốn", "tư", "lăm", "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh",
-    "trăm", "nghìn", "ngàn", "triệu", "tỷ", "phẩy", "không",
+    "một", "mốt", "hai", "ba", "bốn", "tư", "năm", "lăm", "sáu", "bảy", "tám", "chín", "mười", "mươi", "linh", "lẻ",
+    "trăm", "nghìn", "ngàn", "triệu", "tỷ", "tỉ", "phẩy", "chấm", "không",
     "ngoại", "câu", "lạc", "huấn", "luyện", "đội", "thủ", "trung", "tiền", "hậu", "giám", "chủ",
     "toàn", "văn", "phán", "cầu", "dự", "hòa", "đánh", "giải", "bóng", "chiến", "phản", "kháng",
     "cựu", "chấn", "gân", "hợp", "đồng", "công", "bố", "trọng", "kết", "ngả", "bàn", "siêu",
@@ -235,9 +263,16 @@ def _split_oversized_clause_smart(cl_str: str, chunk_len: int) -> List[str]:
                 continue
             if idx_w < total_w and len(cur_w_chunk) > 3:
                 backsteps = 0
-                while len(cur_w_chunk) > 3 and backsteps < 8:
+                while len(cur_w_chunk) > 3:
                     tail_clean = cur_w_chunk[-1].strip(",.;:!?\"'()").lower()
-                    if tail_clean in _NO_DANGLING_END_WORDS:
+                    next_clean = words[idx_w].strip(",.;:!?\"'()").lower() if idx_w < total_w else ""
+                    in_num_chain = (tail_clean in _VN_NUMBER_CHAIN_WORDS) or (
+                        next_clean in ("trăm", "nghìn", "ngàn", "mươi", "linh", "lẻ", "mốt", "lăm", "tư", "phẩy", "chấm")
+                    )
+                    max_back = 40 if in_num_chain else 8
+                    if backsteps >= max_back:
+                        break
+                    if tail_clean in _NO_DANGLING_END_WORDS or in_num_chain:
                         cur_w_chunk.pop()
                         idx_w -= 1
                         backsteps += 1
@@ -807,7 +842,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.19-gomnivoice-vn-en-v13"
+SERVER_BUILD_VERSION = "2026.12.23-gomnivoice-vn-en-v14"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Colab Server")
 
 class SynthesisRequest(BaseModel):
@@ -1332,16 +1367,23 @@ def _qa_score_asr(expected_text: str, asr_text: str) -> dict:
         reasons.append("missing_decimal_phay")
         penalty += 0.35
     exp_no_pct = re.sub(r"\bphần\s+trăm\b", "", exp_lower)
-    if re.search(r"\btrăm\b", exp_no_pct):
+    exp_tram_cnt = len(re.findall(r"\btrăm\b", exp_no_pct))
+    if exp_tram_cnt > 0:
         has_split_year_glitch = bool(re.search(r"\b20\d0\s*[-–]\s*\d{2}\b", asr_lower)) and (
             "hai nghìn không trăm" in exp_no_pct
         )
-        if not (bool(re.search(r"\btrăm\b|\b\d{3,}\b", asr_lower)) and not has_split_year_glitch):
+        asr_no_pct = re.sub(r"\bphần\s+trăm\b", "", asr_lower)
+        asr_hun_cnt = len(re.findall(r"\btrăm\b", asr_no_pct)) + len(re.findall(r"\b\d{3,}\b", asr_no_pct))
+        if has_split_year_glitch or asr_hun_cnt < exp_tram_cnt:
             reasons.append("missing_hundred_tram")
             penalty += 0.30
     if "hai nghìn không trăm hai mươi" in exp_lower:
         if re.search(r"\b200\d\b", asr_lower) and not re.search(r"\b202\d\b", asr_lower):
             reasons.append("garbled_year(202x)")
+            penalty += 0.34
+    if "một nghìn chín trăm" in exp_lower and "một nghìn không trăm" not in exp_lower:
+        if re.search(r"\b10\d{2}\b", asr_lower):
+            reasons.append("garbled_year(19xx)")
             penalty += 0.34
     for m_draw in re.finditer(r"\b(không|một|hai|ba|bốn|năm)\s+đều\b", exp_lower):
         num_w = m_draw.group(1)
@@ -1871,8 +1913,8 @@ def _execute_generate(req: SynthesisRequest, task_id: Optional[str] = None):
             if not block_text.strip():
                 return np.zeros((1, 0), dtype=np.float32)
             is_vi_blk = bool(_QA_VN_DIACRITIC_RE.search(block_text)) or (str(resolved_lang or "").lower() in ("vietnamese", "vi"))
-            eff_chunk_len = 235 if is_vi_blk else 210
-            short_limit = 255 if is_vi_blk else 230
+            eff_chunk_len = 300 if is_vi_blk else 210
+            short_limit = 350 if is_vi_blk else 230
             if len(block_text) <= short_limit or req.duration is not None:
                 local_kwargs = kwargs.copy()
                 local_kwargs["language"] = _smart_chunk_language(block_text, resolved_lang)
@@ -2250,7 +2292,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
         sr = model.sampling_rate
         if len(sub_audios) == 1:
             return _smooth_mid_phrase_glitches(sub_audios[0], sr, sub_texts[0] if sub_texts else "")
-        fade_n = int(0.012 * sr)
+        fade_n = int(0.015 * sr)
         w_out = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[np.newaxis, :]
         w_in = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[np.newaxis, :]
         cleaned_chunks = []
@@ -2260,16 +2302,16 @@ def _execute_studio_batch(req: StudioBatchRequest):
             a = raw_a[np.newaxis, :] if raw_a.ndim == 1 else raw_a.copy()
             cur_t = sub_texts[sub_i].rstrip() if sub_i < len(sub_texts) else ""
             a = _smooth_mid_phrase_glitches(a, sr, cur_t)
-            a = _clean_lead_in_audio(a, sr, pre_buffer_s=(0.045 if sub_i > 0 else 0.075), fade_in_s=0.008)
+            a = _clean_lead_in_audio(a, sr, pre_buffer_s=(0.018 if sub_i > 0 else 0.075), fade_in_s=0.008)
             last_c = cur_t[-1] if cur_t else ""
             if sub_i == num_sub - 1:
                 p_buf, f_out = 0.140, 0.018
             elif last_c in {".", "!", "?", "…", "。", "！", "？"}:
                 p_buf, f_out = 0.115, 0.015
             elif last_c in {",", ";", "—", "–", "、", "，", "；"}:
-                p_buf, f_out = 0.080, 0.012
+                p_buf, f_out = 0.035, 0.010
             else:
-                p_buf, f_out = 0.032, 0.006
+                p_buf, f_out = 0.018, 0.006
             a = _clean_trailing_audio(a, sr, post_buffer_s=p_buf, fade_out_s=f_out)
             cleaned_chunks.append(a)
             active = np.abs(a) > 0.01
@@ -2309,7 +2351,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
                     is_pivot = any(next_t.startswith(px) for px in _PIVOT_PREFIXES)
                     pause_sec = 0.16 if is_pivot else 0.08
                 elif last_c in {",", ";", "—", "–", "、", "，", "；"}:
-                    pause_sec = 0.010
+                    pause_sec = 0.0
                 else:
                     pause_sec = 0.0
                 if pause_sec > 0.0:
@@ -2376,8 +2418,8 @@ def _execute_studio_batch(req: StudioBatchRequest):
 
             resolved_studio_lang = _resolve_request_language(req.language)
             is_vi_t = bool(_QA_VN_DIACRITIC_RE.search(norm_t)) or (str(resolved_studio_lang or "").lower() in ("vietnamese", "vi"))
-            short_lim = 255 if is_vi_t else 230
-            eff_c_len = 235 if is_vi_t else 210
+            short_lim = 350 if is_vi_t else 230
+            eff_c_len = 300 if is_vi_t else 210
             if len(norm_t) <= short_lim:
                 chunks = [norm_t]
             else:

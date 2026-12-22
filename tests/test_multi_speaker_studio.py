@@ -776,14 +776,20 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (255/230), Adaptive Batch 64 + OOM Safeguard, Fast ASR Dataset + v9 QA Tuning
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (350/230), Adaptive Batch 64 + OOM Safeguard, Fast ASR Dataset + v14 QA Tuning
         from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.19-gomnivoice-vn-en-v13")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.23-gomnivoice-vn-en-v14")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("_VN_NUMBER_CHAIN_WORDS", colab_src)
+        self.assertIn("_VN_NUMBER_CHAIN_WORDS", kaggle_src)
+        self.assertIn("_VN_NON_INITIAL_PREV_WORDS", colab_src)
+        self.assertIn("_VN_NON_INITIAL_PREV_WORDS", kaggle_src)
+        self.assertIn('garbled_year(19xx)', colab_src)
+        self.assertIn('garbled_year(19xx)', kaggle_src)
         self.assertIn('"ai", "va",', colab_src)
         self.assertIn('"ai", "va",', kaggle_src)
         self.assertIn("min_lead_samples = int(min(pre_buffer_s, 0.035) * sr)", colab_src)
@@ -851,10 +857,10 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertIn('"qa_warnings"', kaggle_src)
         self.assertNotIn("tighten_duration", colab_src)
         self.assertNotIn("tighten_duration", kaggle_src)
-        self.assertIn("short_lim = 255 if is_vi_t else 230", colab_src)
-        self.assertIn("short_lim = 255 if is_vi_t else 230", kaggle_src)
-        self.assertIn("p_buf, f_out = 0.080, 0.012", colab_src)
-        self.assertIn("p_buf, f_out = 0.080, 0.012", kaggle_src)
+        self.assertIn("short_lim = 350 if is_vi_t else 230", colab_src)
+        self.assertIn("short_lim = 350 if is_vi_t else 230", kaggle_src)
+        self.assertIn("p_buf, f_out = 0.035, 0.010", colab_src)
+        self.assertIn("p_buf, f_out = 0.035, 0.010", kaggle_src)
 
         # Verify QA Review state resets cleanly on new script and updates from any SynthesisWorker (direct or queue)
         fake_w = MagicMock()

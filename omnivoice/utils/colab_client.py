@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.19-gomnivoice-vn-en-v13"
+EXPECTED_SERVER_VERSION = "2026.12.23-gomnivoice-vn-en-v14"
 _NON_VERBAL_MTIME = 0.0
 
 

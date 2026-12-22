@@ -154,7 +154,7 @@ class TestNonVerbal(unittest.TestCase):
             "còn Alex Scott của Bournemouth nhận điểm 8,5 và chỉ số 2,41."
         )
         processed = preprocess_script_for_tts(sample, language="Auto")
-        self.assertIn("Darby Bắc London: Gabriel Magalyes giải cứu Arsenal hòa Tottnum một đều tại sân Gtech.", processed)
+        self.assertIn("Darby Bắc London: Gabriel Magalyes giải cứu Arsenal hòa Tottenham một đều tại sân Gtech.", processed)
         self.assertIn("cuối tháng chín,", processed)
         self.assertIn("trong tháng một,", processed)
         self.assertIn("Bournmoth", processed)
@@ -211,7 +211,7 @@ class TestNonVerbal(unittest.TestCase):
         self.assertIn("bảy mươi hai phẩy bảy phần trăm", processed)
         self.assertIn("một phẩy bảy mươi sáu so với một phẩy hai mươi bảy ở phút tám mươi tư", processed)
         self.assertIn("ba phẩy tám tỷ đô la Mỹ", processed)
-        self.assertIn("hai nghìn không trăm hai mươi sáu đến hai nghìn không trăm hai mươi bảy", processed)
+        self.assertIn("hai nghìn không trăm hai mươi sáu, hai nghìn không trăm hai mươi bảy", processed)
         self.assertIn("một trăm mười bốn cáo buộc giai đoạn hai nghìn không trăm linh chín đến hai nghìn không trăm mười tám", processed)
         self.assertIn("Quả bóng vàng hai nghìn không trăm hai mươi lăm giá bốn mươi tám triệu bảng với hai trăm bốn mươi ba trận", processed)
 
@@ -305,6 +305,68 @@ class TestNonVerbal(unittest.TestCase):
         self.assertIn("thắng luân lưu bốn ba", out_dash)
         self.assertIn("gỡ hòa một đều", out_dash)
         self.assertNotIn("–", out_dash)
+
+    def test_v14_season_ranges_dot_decimals_emdash_vn_sentences_and_atomic_numbers(self):
+        from omnivoice.utils.text import _split_into_sentences, chunk_text_punctuation
+
+        # 1. Consecutive season ranges avoid triple 'đến', while multi-year spans keep 'đến'
+        s_seasons = (
+            "Trước đó, Ủy ban độc lập kết luận đội chủ sân Etihad vi phạm xuyên suốt chín mùa giải "
+            "từ 2009-2010 đến 2017-2018, còn giai đoạn 2027-2030 sẽ áp dụng luật mới từ đầu mùa 2026-2027 đến nay."
+        )
+        out_seasons = preprocess_script_for_tts(s_seasons, language="Auto")
+        self.assertIn(
+            "từ hai nghìn không trăm linh chín, hai nghìn không trăm mười đến hai nghìn không trăm mười bảy, hai nghìn không trăm mười tám",
+            out_seasons,
+        )
+        self.assertIn("giai đoạn hai nghìn không trăm hai mươi bảy đến hai nghìn không trăm ba mươi", out_seasons)
+        self.assertIn("từ đầu mùa hai nghìn không trăm hai mươi sáu, hai nghìn không trăm hai mươi bảy đến nay", out_seasons)
+        self.assertNotIn("mười đến hai nghìn không trăm mười bảy đến", out_seasons)
+
+        # 2. Dot version/decimal ('Forward 4.0') vs thousands ('1.000')
+        s_ver = "Khoản tiền 1.000 tỷ từ chương trình Forward 4.0 và Web 3.5."
+        out_ver = preprocess_script_for_tts(s_ver, language="Auto")
+        self.assertIn("một nghìn tỷ", out_ver)
+        self.assertIn("Forward bốn chấm không", out_ver)
+        self.assertIn("Web ba chấm năm", out_ver)
+
+        # 3. Sentence-initial numbers are capitalized & em-dash becomes smooth comma pause without glued text
+        s_dash_cap = "90 năm sau mùa giải 1936-1937, Martin Palermo — tác giả 236 bàn — bước lên chấm 11 mét."
+        out_dc = preprocess_script_for_tts(s_dash_cap, language="Auto")
+        self.assertTrue(out_dc.startswith("Chín mươi năm sau mùa giải một nghìn chín trăm ba mươi sáu, một nghìn chín trăm ba mươi bảy"))
+        self.assertIn("Martin Palermo, tác giả hai trăm ba mươi sáu bàn, bước lên", out_dc)
+        self.assertNotIn("—", out_dc)
+
+        # 4. Vietnamese single-letter sentence endings ('Đông Nam Á.', 'nước Ý.', 'Serie A.') MUST split properly
+        #    while English middle initials ('John F. Kennedy') stay intact
+        s_vn_end = (
+            "Đội tuyển bảo vệ ngôi vô địch Đông Nam Á. Chính phong độ ổn định giúp anh tỏa sáng. "
+            "Cầu thủ rời nước Ý. Sau đó anh vô địch Serie A. Huyền thoại John F. Kennedy từng phát biểu."
+        )
+        sents = _split_into_sentences(s_vn_end)
+        self.assertEqual(len(sents), 5, f"Expected 5 sentences, got {len(sents)}: {sents}")
+        self.assertTrue(sents[0].endswith("Đông Nam Á."))
+        self.assertTrue(sents[1].startswith("Chính phong độ"))
+        self.assertTrue(sents[2].endswith("nước Ý."))
+        self.assertTrue(sents[3].endswith("Serie A."))
+        self.assertIn("John F. Kennedy", sents[4])
+
+        # 5. Oversized clause chunker NEVER chops inside a Vietnamese multi-word number/year chain
+        huge_num_clause = (
+            "Ủy ban độc lập kết luận đội chủ sân Etihad vi phạm nghiêm trọng các quy định tài chính xuyên suốt chín mùa giải "
+            "từ hai nghìn không trăm linh chín đến hai nghìn không trăm mười đến hai nghìn không trăm mười bảy đến hai nghìn không trăm mười tám"
+        )
+        chunks = chunk_text_punctuation(huge_num_clause, chunk_len=190, min_chunk_len=22)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks[:-1]:
+            self.assertFalse(ch.rstrip().endswith(("không", "nghìn", "trăm", "mười", "đến", "từ")), f"Split inside number: {ch}")
+        self.assertFalse(chunks[1].lstrip().startswith(("trăm", "nghìn", "mươi", "linh")), f"Next chunk starts mid-number: {chunks[1]}")
+
+        # 6. Tottenham stays natural English (not 'Tottnum' which sounds like 'Tốt Nồm')
+        out_tot = preprocess_script_for_tts("Cổ động viên Tottenham Hotspur và Tottenham rất bức xúc.", language="Auto")
+        self.assertIn("Tottenham Hotspur", out_tot)
+        self.assertIn("Tottenham", out_tot)
+        self.assertNotIn("Tottnum", out_tot)
 
 
 if __name__ == "__main__":

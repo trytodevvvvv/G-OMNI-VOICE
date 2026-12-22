@@ -268,21 +268,27 @@ def score_asr_transcript(expected_text: str, asr_text: str) -> Dict[str, object]
             penalty += 0.35
 
     # 3. Critical Vietnamese hundreds marker ('trăm') check — ignore 'phần trăm' (%)
-    #    Accept verbal 'trăm' or >=3-digit integer (958, 200), while catching split years like '2020-28'
+    #    Count-aware: catches swallowed 'chín trăm' (e.g. 1936 -> 'một nghìn ba mươi sáu') even when other years in the same sentence succeed
     exp_no_pct = re.sub(r"\bphần\s+trăm\b", "", exp_lower)
-    if re.search(r"\btrăm\b", exp_no_pct):
+    exp_tram_cnt = len(re.findall(r"\btrăm\b", exp_no_pct))
+    if exp_tram_cnt > 0:
         has_split_year_glitch = bool(re.search(r"\b20\d0\s*[-–]\s*\d{2}\b", asr_lower)) and (
             "hai nghìn không trăm" in exp_no_pct
         )
-        has_hundred_in_asr = bool(re.search(r"\btrăm\b|\b\d{3,}\b", asr_lower)) and not has_split_year_glitch
-        if not has_hundred_in_asr:
+        asr_no_pct = re.sub(r"\bphần\s+trăm\b", "", asr_lower)
+        asr_hun_cnt = len(re.findall(r"\btrăm\b", asr_no_pct)) + len(re.findall(r"\b\d{3,}\b", asr_no_pct))
+        if has_split_year_glitch or asr_hun_cnt < exp_tram_cnt:
             reasons.append("missing_hundred_tram")
             penalty += 0.30
 
-    # 3a. 202x year integrity check (catches '2027' swallowed into '2007')
+    # 3a. 202x / 19xx year integrity check (catches '2027' swallowed into '2007' and '1936' swallowed into '1036')
     if "hai nghìn không trăm hai mươi" in exp_lower:
         if re.search(r"\b200\d\b", asr_lower) and not re.search(r"\b202\d\b", asr_lower):
             reasons.append("garbled_year(202x)")
+            penalty += 0.34
+    if "một nghìn chín trăm" in exp_lower and "một nghìn không trăm" not in exp_lower:
+        if re.search(r"\b10\d{2}\b", asr_lower):
+            reasons.append("garbled_year(19xx)")
             penalty += 0.34
 
     # 3b. Draw scoreline anchor check (e.g. 'một đều', 'hai đều', 'không đều') — catches swallowed 'một đều' -> 'Ammoud đều'
