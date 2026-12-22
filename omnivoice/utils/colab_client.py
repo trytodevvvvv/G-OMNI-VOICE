@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 
 
-EXPECTED_SERVER_VERSION = "2026.12.23-gomnivoice-vn-en-v14"
+EXPECTED_SERVER_VERSION = "2026.12.23-gomnivoice-vn-en-v15"
 _NON_VERBAL_MTIME = 0.0
 
 
@@ -135,20 +135,35 @@ class ColabClient:
         self.set_base_url(base_url)
 
     @staticmethod
-    def format_colab_http_error(status_code: int, raw_text: str) -> str:
+    def _detect_tunnel_provider_label(url: str = "", raw_text: str = "") -> str:
+        low = f"{url or ''} {raw_text or ''}".lower()
+        if "serveousercontent.com" in low or "serveo.net" in low:
+            return "Serveo (SSH Tunnel)"
+        if ".lhr.life" in low or "localhost.run" in low:
+            return "Localhost.run (SSH Tunnel)"
+        if "pinggy." in low:
+            return "Pinggy (SSH Tunnel)"
+        if "trycloudflare.com" in low or "cloudflare" in low or "argo tunnel" in low:
+            return "Cloudflare Tunnel"
+        return "Đường hầm Colab / Kaggle"
+
+    @staticmethod
+    def format_colab_http_error(status_code: int, raw_text: str, url: str = "") -> str:
         """
-        Làm sạch thông báo lỗi HTTP trả về từ Cloudflare / Colab.
-        Loại bỏ hoàn toàn trang mã nguồn HTML/JS dài hàng nghìn ký tự (như lỗi 530 / 1033 của Cloudflare)
-        và dịch sang hướng dẫn tiếng Việt ngắn gọn, rõ ràng.
+        Làm sạch thông báo lỗi HTTP trả về từ Cloudflare / Serveo / Localhost.run / Pinggy / Colab.
+        Loại bỏ hoàn toàn trang mã nguồn HTML/JS dài hàng nghìn ký tự (như lỗi 502 / 530 / 1033)
+        và dịch sang hướng dẫn tiếng Việt ngắn gọn, đúng nhà cung cấp đường hầm.
         """
         txt = (raw_text or "").strip()
         low = txt.lower()
+        provider = ColabClient._detect_tunnel_provider_label(url, txt)
 
         if status_code in (530, 502, 503, 504) or "errorcode: 1033" in low or "1033" in low or "cloudflare tunnel error" in low or "argo tunnel error" in low:
+            code_suffix = f"{status_code} / 1033" if ("1033" in low or status_code == 530) else str(status_code)
             return (
-                f"Đường hầm Cloudflare (Mã lỗi {status_code} / 1033) hiện đã ngắt kết nối hoặc link Colab đã hết hạn.\n\n"
-                "• Nguyên nhân: Đường link trycloudflare.com này thuộc phiên chạy cũ đã dừng, hoặc tab Google Colab / Kaggle đã bị ngắt.\n"
-                "• Cách khắc phục: Hãy mở lại tab Google Colab, kiểm tra ô code còn đang chạy không và copy đường link trycloudflare.com mới nhất dán vào Tool."
+                f"{provider} (Mã lỗi {code_suffix}) hiện đã ngắt kết nối hoặc link Colab đã hết hạn.\n\n"
+                f"• Nguyên nhân: Kết nối tạm thời của {provider} bị đóng giữa phiên, hoặc tab Google Colab / Kaggle đã ngừng chạy.\n"
+                "• Cách khắc phục: Mở tab Google Colab — nếu Watchdog v15 vừa tự khởi tạo lại đường hầm mới, chỉ cần copy link mới nhất dán lại vào Tool và bấm Kết nối."
             )
 
         if status_code == 404 and ("<!doctype html" in low or "<html" in low):
@@ -161,8 +176,8 @@ class ColabClient:
             title_match = re.search(r"<title[^>]*>(.*?)</title>", txt, flags=re.IGNORECASE | re.DOTALL)
             if title_match:
                 clean_title = re.sub(r"\s+", " ", title_match.group(1)).strip()
-                return f"Máy chủ trung gian Cloudflare phản hồi mã lỗi {status_code} ({clean_title}). Vui lòng kiểm tra lại kết nối trên Google Colab."
-            return f"Máy chủ Colab / Cloudflare phản hồi mã lỗi HTTP {status_code}. Vui lòng kiểm tra lại đường link trycloudflare.com trên Colab."
+                return f"Máy chủ trung gian ({provider}) phản hồi mã lỗi {status_code} ({clean_title}). Vui lòng kiểm tra lại kết nối trên Google Colab."
+            return f"Máy chủ Colab / {provider} phản hồi mã lỗi HTTP {status_code}. Vui lòng kiểm tra lại đường link mới nhất trên Colab."
 
         if len(txt) > 300:
             txt = txt[:300].rstrip() + "..."
@@ -312,7 +327,7 @@ class ColabClient:
                         response = requests.get(health_url, timeout=timeout)
                     if response.status_code == 200:
                         return response.json()
-                    raise ConnectionError(self.format_colab_http_error(response.status_code, response.text))
+                    raise ConnectionError(self.format_colab_http_error(response.status_code, response.text, self.base_url))
                 except requests.RequestException as exc:
                     last_exc = exc
                     is_dns = self._is_transient_dns_exception(exc)
@@ -498,7 +513,7 @@ class ColabClient:
         # 2. Fallback to direct synchronous call
         resp = requests.post(url, json=payload, timeout=180)
         if resp.status_code != 200:
-            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
+            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text, self.base_url))
 
         res_json = resp.json()
         if not res_json.get("success", False):
@@ -565,7 +580,7 @@ class ColabClient:
 
         resp = requests.post(url, json=payload, timeout=180)
         if resp.status_code != 200:
-            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
+            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text, self.base_url))
 
         res_json = resp.json()
         if not res_json.get("success", False):
@@ -629,7 +644,7 @@ class ColabClient:
 
         resp = requests.post(url, json=payload, timeout=180)
         if resp.status_code != 200:
-            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
+            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text, self.base_url))
 
         res_json = resp.json()
         if not res_json.get("success", False):
@@ -738,7 +753,7 @@ class ColabClient:
         # 2. Fallback to direct synchronous call
         resp = requests.post(url, json=payload, timeout=300)
         if resp.status_code != 200:
-            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text))
+            raise RuntimeError(self.format_colab_http_error(resp.status_code, resp.text, self.base_url))
 
         res_json = resp.json()
         if not res_json.get("success", False):

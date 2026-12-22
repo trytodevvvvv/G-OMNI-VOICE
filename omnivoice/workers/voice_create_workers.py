@@ -217,7 +217,8 @@ class CrossLingualVoiceWorker(QThread):
                     "voice_clone_prompt": source_prompt,
                     "generation_config": gen_config,
                     "language": self.target_lang if self.target_lang != "Auto" else None,
-                    "speed": 1.0
+                    "speed": 1.0,
+                    "auto_qa": False,
                 }
                 if self.accent_instruct and self.accent_instruct.strip():
                     kwargs["instruct"] = self.accent_instruct.strip()
@@ -289,6 +290,212 @@ class CrossLingualVoiceWorker(QThread):
                     pass
 
 
+class VoiceDesignWorker(QThread):
+    """
+    Thiết Kế Giọng AI Độc Quyền 100% (Zero-Clone Voice Design):
+    - Sinh 1 hoặc 3 biến thể nhân vật AI song song (A / B / C) hoàn toàn từ mô tả instruct
+      (gender, age, pitch, accent, style) — 0% liên quan giọng gốc.
+    - Khóa & lưu mẫu ưng ý nhất thành Voice Profile (.pt) + AI Vocal Mastering chuẩn phòng thu.
+    """
+    finished = Signal(str, str)             # (voice_name, error)
+    variants_finished = Signal(list, str)   # ([(waveform_int16, sr), ...], error)
+    progress = Signal(int, str, str)        # (percent, step_title, detail_msg)
+
+    def __init__(
+        self,
+        instruct: str,
+        calib_text: str,
+        target_lang: str = "vi",
+        speed: float = 1.0,
+        guidance_scale: float = 2.2,
+        num_variants: int = 3,
+        num_step: int = 32,
+        studio_mastering: bool = True,
+        new_voice_name: str = "",
+        action: str = "preview",            # "preview" or "save"
+        colab_client=None,
+        selected_waveform=None,
+        selected_sr: int = 24000,
+    ):
+        super().__init__()
+        self.instruct = sanitize_instruct_input(instruct)
+        self.calib_text = (calib_text or "").strip()
+        self.target_lang = target_lang or "vi"
+        self.speed = float(speed or 1.0)
+        self.guidance_scale = float(guidance_scale or 2.2)
+        self.num_variants = max(1, min(3, int(num_variants or 3)))
+        self.num_step = int(num_step) if num_step else 32
+        self.studio_mastering = bool(studio_mastering)
+        self.new_voice_name = (new_voice_name or "").strip()
+        self.action = action
+        self.colab_client = colab_client
+        self.selected_waveform = selected_waveform
+        self.selected_sr = int(selected_sr or 24000)
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def _to_int16(self, audio_np) -> np.ndarray:
+        arr = np.asarray(audio_np)
+        if arr.ndim > 1:
+            arr = arr.squeeze()
+        if arr.dtype == np.int16:
+            return arr
+        return np.clip(arr * 32767.0, -32768.0, 32767.0).astype(np.int16)
+
+    def run(self):
+        import torch
+        tmp_wav = None
+        try:
+            voices_dir = os.path.join("user_data", "omnivoice", "voices")
+            os.makedirs(voices_dir, exist_ok=True)
+
+            if self.action == "preview":
+                self.progress.emit(
+                    20,
+                    "Voice Design AI",
+                    f"Đang sinh song song {self.num_variants} biến thể giọng AI độc quyền ({self.instruct or 'mặc định'})...",
+                )
+                gen_config = OmniVoiceGenerationConfig(
+                    num_step=self.num_step,
+                    guidance_scale=self.guidance_scale,
+                    position_temperature=1.45,
+                    class_temperature=0.15,
+                    denoise=True,
+                    preprocess_prompt=True,
+                )
+                variants = []
+                # Ưu tiên chạy 1 phát GPU song song qua generate_studio_batch để có 3 mẫu A/B/C chỉ trong ~4-6 giây
+                try:
+                    batch_items = [
+                        {
+                            "text": self.calib_text,
+                            "voice_key": "",
+                            "speed": self.speed,
+                            "instruct": self.instruct or None,
+                        }
+                        for _ in range(self.num_variants)
+                    ]
+                    batch_res = self.colab_client.generate_studio_batch(
+                        items=batch_items,
+                        voices_prompts={},
+                        generation_config=gen_config,
+                        language=self.target_lang,
+                        fast_transfer=True,
+                        auto_qa=False,
+                    )
+                    for wav_np, sr_v in batch_res:
+                        if wav_np is not None and len(wav_np) > 0:
+                            variants.append((self._to_int16(wav_np), int(sr_v or 24000)))
+                except Exception as batch_err:
+                    logging.warning(f"VoiceDesign batch fallback to sequential generate: {batch_err}")
+                    variants = []
+                    for idx_v in range(self.num_variants):
+                        if not self._is_running:
+                            return
+                        pct = 25 + int((idx_v / max(1, self.num_variants)) * 65)
+                        self.progress.emit(pct, "Voice Design AI", f"Đang sinh biến thể {chr(65 + idx_v)}/{self.num_variants}...")
+                        wav_np, sr_v = self.colab_client.generate(
+                            self.calib_text,
+                            voice_clone_prompt=None,
+                            generation_config=gen_config,
+                            language=self.target_lang,
+                            instruct=self.instruct or None,
+                            speed=self.speed,
+                            auto_qa=False,
+                        )
+                        if wav_np is not None and len(wav_np) > 0:
+                            variants.append((self._to_int16(wav_np), int(sr_v or 24000)))
+
+                if not self._is_running:
+                    return
+                if not variants:
+                    raise RuntimeError("Không sinh được mẫu giọng AI nào từ máy chủ GPU.")
+                self.progress.emit(100, "Hoàn Thành", f"Đã sinh xong {len(variants)} biến thể giọng AI độc quyền!")
+                self.variants_finished.emit(variants, "")
+                return
+
+            # Action: Save chosen variant into permanent .pt Voice Profile
+            waveform = self.selected_waveform
+            sr = self.selected_sr
+            if waveform is None or len(waveform) == 0:
+                self.progress.emit(30, "Voice Design AI", "Đang sinh giọng AI độc quyền trước khi lưu profile...")
+                gen_config = OmniVoiceGenerationConfig(
+                    num_step=self.num_step,
+                    guidance_scale=self.guidance_scale,
+                    position_temperature=1.35,
+                    class_temperature=0.10,
+                    denoise=True,
+                    preprocess_prompt=True,
+                )
+                wav_np, sr_v = self.colab_client.generate(
+                    self.calib_text,
+                    voice_clone_prompt=None,
+                    generation_config=gen_config,
+                    language=self.target_lang,
+                    instruct=self.instruct or None,
+                    speed=self.speed,
+                    auto_qa=False,
+                )
+                waveform = self._to_int16(wav_np)
+                sr = int(sr_v or 24000)
+
+            if not self._is_running:
+                return
+
+            self.progress.emit(65, "Chuẩn Bị Audio", "Đang xuất âm thanh giọng AI độc quyền để trích xuất vector...")
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp_wav = tf.name
+            sf.write(tmp_wav, waveform, sr)
+
+            self.progress.emit(85, "Khóa Vector (.pt)", f"Colab GPU đang khóa profile độc quyền '{self.new_voice_name}'...")
+            _, new_prompt = self.colab_client.create_voice(
+                ref_audio_path=tmp_wav,
+                ref_text=self.calib_text,
+                voice_name=self.new_voice_name,
+                smart_trim=False,
+                normalize_rms=True,
+                studio_mastering=self.studio_mastering,
+                separate_vocals=False,
+            )
+
+            out_path = os.path.join(voices_dir, f"{self.new_voice_name}.pt")
+            torch.save(new_prompt, out_path)
+
+            meta_path = os.path.join(voices_dir, f"{self.new_voice_name}.json")
+            meta_data = {
+                "voice_name": self.new_voice_name,
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "studio_mastering": bool(self.studio_mastering),
+                "target_language": self.target_lang,
+                "emotion_style_id": "voice_design",
+                "emotion_name": "Voice Design (100% AI Độc Quyền)",
+                "design_instruct": self.instruct,
+                "instruct": "",
+            }
+            try:
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(meta_data, f, indent=2, ensure_ascii=False)
+            except Exception as j_err:
+                logging.warning(f"Failed to write sidecar voice design metadata: {j_err}")
+
+            self.progress.emit(100, "Thành Công", f"Đã lưu giọng AI độc quyền '{self.new_voice_name}'!")
+            self.finished.emit(self.new_voice_name, "")
+        except Exception as e:
+            logging.exception("VoiceDesignWorker error")
+            if self.action == "preview":
+                self.variants_finished.emit([], str(e))
+            else:
+                self.finished.emit("", str(e))
+        finally:
+            if tmp_wav and os.path.exists(tmp_wav):
+                try:
+                    os.remove(tmp_wav)
+                except Exception:
+                    pass
+
+
 class MixVoiceWorker(QThread):
     finished = Signal(str, str)                      # (voice_name, error)
     preview_finished = Signal(np.ndarray, int, str)  # (waveform, sampling_rate, error)
@@ -314,8 +521,10 @@ class MixVoiceWorker(QThread):
         colab_client=None,
         cached_waveform=None,
         cached_sr=24000,
-        num_step: int = 50,
-        target_lang: str = "auto"
+        num_step: int = 32,
+        target_lang: str = "auto",
+        neural_resynth: bool = True,
+        studio_mastering: bool = True,
     ):
         super().__init__()
         self.mode = mode
@@ -336,8 +545,10 @@ class MixVoiceWorker(QThread):
         self.colab_client = colab_client
         self.cached_waveform = cached_waveform
         self.cached_sr = cached_sr
-        self.num_step = int(num_step) if num_step else 50
+        self.num_step = int(num_step) if num_step else 32
         self.target_lang = target_lang
+        self.neural_resynth = bool(neural_resynth)
+        self.studio_mastering = bool(studio_mastering)
         self._is_running = True
 
     def stop(self):
@@ -381,7 +592,7 @@ class MixVoiceWorker(QThread):
             sr = self.cached_sr
 
             if waveform is None or len(waveform) == 0:
-                self.progress.emit(40, "Sinh Âm Thanh", f"Colab GPU đang đọc câu văn hiệu chuẩn ({self.num_step} steps vi phân)...")
+                self.progress.emit(35, "Sinh Âm Thanh", f"Colab GPU đang đọc câu hiệu chuẩn ({self.num_step} steps nhanh)...")
 
                 gen_config = OmniVoiceGenerationConfig(
                     num_step=self.num_step,
@@ -394,6 +605,7 @@ class MixVoiceWorker(QThread):
                     "voice_clone_prompt": target_prompt,
                     "generation_config": gen_config,
                     "speed": self.speed,
+                    "auto_qa": False,
                 }
                 if self.target_lang and self.target_lang != "auto":
                     kwargs["language"] = self.target_lang
@@ -407,10 +619,52 @@ class MixVoiceWorker(QThread):
                 if len(audio_np.shape) > 1:
                     audio_np = audio_np.squeeze()
 
+                has_morph = abs(self.pitch_steps) > 0.05 or abs(self.formant_ratio - 1.0) > 0.01
+
                 # Biến đổi DSP Pitch & Formant nếu có cấu hình
-                if abs(self.pitch_steps) > 0.05 or abs(self.formant_ratio - 1.0) > 0.01:
-                    self.progress.emit(65, "Biến Đổi DSP", f"Đang dịch Pitch ({self.pitch_steps:+.1f} st) & Formant ({self.formant_ratio:.2f}x)...")
+                if has_morph:
+                    self.progress.emit(55, "Biến Đổi Âm Học", f"Đang dịch Pitch ({self.pitch_steps:+.1f} st) & Formant ({self.formant_ratio:.2f}x)...")
                     audio_np = morph_audio(audio_np, sr, pitch_steps=self.pitch_steps, formant_ratio=self.formant_ratio)
+
+                # Tái Tổng Hợp Neural 2 Bước (AI Re-Synthesis): xóa sạch tạp âm phase vocoder & dựng dây thanh quản tự nhiên mới
+                if self.neural_resynth and (has_morph or self.mode == "blend") and self._is_running:
+                    resynth_tmp = None
+                    try:
+                        self.progress.emit(70, "AI Re-Synthesis", "Đang tái tổng hợp dây thanh quản tự nhiên & AI Vocal Mastering...")
+                        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as rtf:
+                            resynth_tmp = rtf.name
+                        sf.write(resynth_tmp, audio_np, sr)
+                        _, shifted_prompt = self.colab_client.create_voice(
+                            ref_audio_path=resynth_tmp,
+                            ref_text=self.calib_text,
+                            voice_name="_tmp_mix_resynth",
+                            smart_trim=False,
+                            normalize_rms=True,
+                            studio_mastering=self.studio_mastering,
+                            separate_vocals=False,
+                        )
+                        re_kwargs = {
+                            "voice_clone_prompt": shifted_prompt,
+                            "generation_config": gen_config,
+                            "speed": self.speed,
+                            "auto_qa": False,
+                        }
+                        if self.target_lang and self.target_lang != "auto":
+                            re_kwargs["language"] = self.target_lang
+                        audio_re, sr_re = self.colab_client.generate(self.calib_text, **re_kwargs)
+                        if sr_re:
+                            sr = sr_re
+                        if len(audio_re.shape) > 1:
+                            audio_re = audio_re.squeeze()
+                        audio_np = audio_re
+                    except Exception as re_err:
+                        logging.warning(f"Neural Re-Synthesis fallback to direct morph: {re_err}")
+                    finally:
+                        if resynth_tmp and os.path.exists(resynth_tmp):
+                            try:
+                                os.remove(resynth_tmp)
+                            except Exception:
+                                pass
 
                 if audio_np.dtype == np.int16:
                     waveform = audio_np
@@ -438,7 +692,8 @@ class MixVoiceWorker(QThread):
                 voice_name=self.new_voice_name,
                 smart_trim=False,
                 normalize_rms=True,
-                studio_mastering=False
+                studio_mastering=self.studio_mastering,
+                separate_vocals=False,
             )
 
             out_path = os.path.join(voices_dir, f"{self.new_voice_name}.pt")
@@ -449,9 +704,10 @@ class MixVoiceWorker(QThread):
             meta_data = {
                 "voice_name": self.new_voice_name,
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "studio_mastering": False,
+                "studio_mastering": bool(self.studio_mastering),
+                "neural_resynth": bool(self.neural_resynth),
                 "emotion_style_id": "mix_voice",
-                "emotion_name": "Mix Voice (Voice Morphing & Fusion)",
+                "emotion_name": "Mix Voice (Neural Re-Synth & Fusion)",
                 "mode": self.mode,
                 "applied_instruct": sanitize_instruct_input(self.instruct) if self.instruct else "",
                 "instruct": ""
@@ -478,6 +734,212 @@ class MixVoiceWorker(QThread):
             logging.exception("MixVoiceWorker error")
             if self.action == "preview":
                 self.preview_finished.emit(np.array([], dtype=np.int16), 24000, str(e))
+            else:
+                self.finished.emit("", str(e))
+        finally:
+            if tmp_wav and os.path.exists(tmp_wav):
+                try:
+                    os.remove(tmp_wav)
+                except Exception:
+                    pass
+
+
+class VoiceDesignWorker(QThread):
+    """
+    Thiết Kế Giọng AI Độc Quyền 100% (Zero-Clone Voice Design):
+    - Sinh 1 hoặc 3 biến thể nhân vật AI song song (A / B / C) hoàn toàn từ mô tả instruct
+      (gender, age, pitch, accent, style) — 0% liên quan giọng gốc.
+    - Khóa & lưu mẫu ưng ý nhất thành Voice Profile (.pt) + AI Vocal Mastering chuẩn phòng thu.
+    """
+    finished = Signal(str, str)             # (voice_name, error)
+    variants_finished = Signal(list, str)   # ([(waveform_int16, sr), ...], error)
+    progress = Signal(int, str, str)        # (percent, step_title, detail_msg)
+
+    def __init__(
+        self,
+        instruct: str,
+        calib_text: str,
+        target_lang: str = "vi",
+        speed: float = 1.0,
+        guidance_scale: float = 2.2,
+        num_variants: int = 3,
+        num_step: int = 32,
+        studio_mastering: bool = True,
+        new_voice_name: str = "",
+        action: str = "preview",            # "preview" or "save"
+        colab_client=None,
+        selected_waveform=None,
+        selected_sr: int = 24000,
+    ):
+        super().__init__()
+        self.instruct = sanitize_instruct_input(instruct)
+        self.calib_text = (calib_text or "").strip()
+        self.target_lang = target_lang or "vi"
+        self.speed = float(speed or 1.0)
+        self.guidance_scale = float(guidance_scale or 2.2)
+        self.num_variants = max(1, min(3, int(num_variants or 3)))
+        self.num_step = int(num_step) if num_step else 32
+        self.studio_mastering = bool(studio_mastering)
+        self.new_voice_name = (new_voice_name or "").strip()
+        self.action = action
+        self.colab_client = colab_client
+        self.selected_waveform = selected_waveform
+        self.selected_sr = int(selected_sr or 24000)
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def _to_int16(self, audio_np) -> np.ndarray:
+        arr = np.asarray(audio_np)
+        if arr.ndim > 1:
+            arr = arr.squeeze()
+        if arr.dtype == np.int16:
+            return arr
+        return np.clip(arr * 32767.0, -32768.0, 32767.0).astype(np.int16)
+
+    def run(self):
+        import torch
+        tmp_wav = None
+        try:
+            voices_dir = os.path.join("user_data", "omnivoice", "voices")
+            os.makedirs(voices_dir, exist_ok=True)
+
+            if self.action == "preview":
+                self.progress.emit(
+                    20,
+                    "Voice Design AI",
+                    f"Đang sinh song song {self.num_variants} biến thể giọng AI độc quyền ({self.instruct or 'mặc định'})...",
+                )
+                gen_config = OmniVoiceGenerationConfig(
+                    num_step=self.num_step,
+                    guidance_scale=self.guidance_scale,
+                    position_temperature=1.45,
+                    class_temperature=0.15,
+                    denoise=True,
+                    preprocess_prompt=True,
+                )
+                variants = []
+                # Ưu tiên chạy 1 phát GPU song song qua generate_studio_batch để có 3 mẫu A/B/C chỉ trong ~4-6 giây
+                try:
+                    batch_items = [
+                        {
+                            "text": self.calib_text,
+                            "voice_key": "",
+                            "speed": self.speed,
+                            "instruct": self.instruct or None,
+                        }
+                        for _ in range(self.num_variants)
+                    ]
+                    batch_res = self.colab_client.generate_studio_batch(
+                        items=batch_items,
+                        voices_prompts={},
+                        generation_config=gen_config,
+                        language=self.target_lang,
+                        fast_transfer=True,
+                        auto_qa=False,
+                    )
+                    for wav_np, sr_v in batch_res:
+                        if wav_np is not None and len(wav_np) > 0:
+                            variants.append((self._to_int16(wav_np), int(sr_v or 24000)))
+                except Exception as batch_err:
+                    logging.warning(f"VoiceDesign batch fallback to sequential generate: {batch_err}")
+                    variants = []
+                    for idx_v in range(self.num_variants):
+                        if not self._is_running:
+                            return
+                        pct = 25 + int((idx_v / max(1, self.num_variants)) * 65)
+                        self.progress.emit(pct, "Voice Design AI", f"Đang sinh biến thể {chr(65 + idx_v)}/{self.num_variants}...")
+                        wav_np, sr_v = self.colab_client.generate(
+                            self.calib_text,
+                            voice_clone_prompt=None,
+                            generation_config=gen_config,
+                            language=self.target_lang,
+                            instruct=self.instruct or None,
+                            speed=self.speed,
+                            auto_qa=False,
+                        )
+                        if wav_np is not None and len(wav_np) > 0:
+                            variants.append((self._to_int16(wav_np), int(sr_v or 24000)))
+
+                if not self._is_running:
+                    return
+                if not variants:
+                    raise RuntimeError("Không sinh được mẫu giọng AI nào từ máy chủ GPU.")
+                self.progress.emit(100, "Hoàn Thành", f"Đã sinh xong {len(variants)} biến thể giọng AI độc quyền!")
+                self.variants_finished.emit(variants, "")
+                return
+
+            # Action: Save chosen variant into permanent .pt Voice Profile
+            waveform = self.selected_waveform
+            sr = self.selected_sr
+            if waveform is None or len(waveform) == 0:
+                self.progress.emit(30, "Voice Design AI", "Đang sinh giọng AI độc quyền trước khi lưu profile...")
+                gen_config = OmniVoiceGenerationConfig(
+                    num_step=self.num_step,
+                    guidance_scale=self.guidance_scale,
+                    position_temperature=1.35,
+                    class_temperature=0.10,
+                    denoise=True,
+                    preprocess_prompt=True,
+                )
+                wav_np, sr_v = self.colab_client.generate(
+                    self.calib_text,
+                    voice_clone_prompt=None,
+                    generation_config=gen_config,
+                    language=self.target_lang,
+                    instruct=self.instruct or None,
+                    speed=self.speed,
+                    auto_qa=False,
+                )
+                waveform = self._to_int16(wav_np)
+                sr = int(sr_v or 24000)
+
+            if not self._is_running:
+                return
+
+            self.progress.emit(65, "Chuẩn Bị Audio", "Đang xuất âm thanh giọng AI độc quyền để trích xuất vector...")
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp_wav = tf.name
+            sf.write(tmp_wav, waveform, sr)
+
+            self.progress.emit(85, "Khóa Vector (.pt)", f"Colab GPU đang khóa profile độc quyền '{self.new_voice_name}'...")
+            _, new_prompt = self.colab_client.create_voice(
+                ref_audio_path=tmp_wav,
+                ref_text=self.calib_text,
+                voice_name=self.new_voice_name,
+                smart_trim=False,
+                normalize_rms=True,
+                studio_mastering=self.studio_mastering,
+                separate_vocals=False,
+            )
+
+            out_path = os.path.join(voices_dir, f"{self.new_voice_name}.pt")
+            torch.save(new_prompt, out_path)
+
+            meta_path = os.path.join(voices_dir, f"{self.new_voice_name}.json")
+            meta_data = {
+                "voice_name": self.new_voice_name,
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "studio_mastering": bool(self.studio_mastering),
+                "target_language": self.target_lang,
+                "emotion_style_id": "voice_design",
+                "emotion_name": "Voice Design (100% AI Độc Quyền)",
+                "design_instruct": self.instruct,
+                "instruct": "",
+            }
+            try:
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(meta_data, f, indent=2, ensure_ascii=False)
+            except Exception as j_err:
+                logging.warning(f"Failed to write sidecar voice design metadata: {j_err}")
+
+            self.progress.emit(100, "Thành Công", f"Đã lưu giọng AI độc quyền '{self.new_voice_name}'!")
+            self.finished.emit(self.new_voice_name, "")
+        except Exception as e:
+            logging.exception("VoiceDesignWorker error")
+            if self.action == "preview":
+                self.variants_finished.emit([], str(e))
             else:
                 self.finished.emit("", str(e))
         finally:

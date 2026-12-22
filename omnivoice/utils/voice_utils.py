@@ -122,9 +122,10 @@ def morph_audio(waveform_np: np.ndarray, sr: int, pitch_steps: float = 0.0, form
 
 def blend_prompts(p_a, p_b, ratio_a: float = 0.5):
     """
-    Lai trộn 2 VoiceClonePrompt A và B theo tỷ lệ ratio_a (0.1 đến 0.9) mà vẫn giữ nguyên vẹn
-    100% sự đồng bộ giữa ref_audio_tokens và ref_text (không cắt ngang chữ tiếng Việt/chữ cái).
-    Giọng chiếm ưu thế được đặt sau cùng (sát vùng sinh audio mới) để có trọng số chú ý cao hơn.
+    Lai trộn 2 VoiceClonePrompt A và B theo tỷ lệ ratio_a (0.1 đến 0.9) với cân bằng độ dài token
+    theo đúng tỷ trọng (tránh tình trạng 1 giọng dài hơn đè bẹp giọng còn lại):
+    - Cắt/cân bằng phần đuôi theo ngân sách token tổng <= 380 frames (~15s) dựa theo tỷ lệ A/B.
+    - Giữ nguyên câu thoại đồng bộ cho từng giọng để tránh lệch alignment.
     """
     import torch
     from omnivoice.models.config import VoiceClonePrompt
@@ -135,22 +136,41 @@ def blend_prompts(p_a, p_b, ratio_a: float = 0.5):
     txt_a = (getattr(p_a, "ref_text", "") or "").strip()
     txt_b = (getattr(p_b, "ref_text", "") or "").strip()
 
-    if ratio_a >= 0.5:
-        sec_tok, sec_txt = tok_b, txt_b
-        dom_tok, dom_txt = tok_a, txt_a
-        dom_ratio = ratio_a
-    else:
-        sec_tok, sec_txt = tok_a, txt_a
-        dom_tok, dom_txt = tok_b, txt_b
-        dom_ratio = 1.0 - ratio_a
+    # Cân bằng độ dài đại diện giữa 2 giọng theo đúng tỷ lệ ratio_a (khi có thể lặp nhẹ giọng ưu thế)
+    len_a = int(tok_a.size(-1))
+    len_b = int(tok_b.size(-1))
 
-    # Put dominant voice last (recency dominance); repeat dominant if >= 0.70 and fits within 18s (450 tokens)
-    if dom_ratio >= 0.70 and (sec_tok.size(-1) + 2 * dom_tok.size(-1)) <= 450:
-        token_parts = [sec_tok, dom_tok, dom_tok]
-        text_parts = [p for p in (sec_txt, dom_txt, dom_txt) if p]
+    if ratio_a >= 0.65:
+        if (len_b + 2 * len_a) <= 450:
+            token_parts = [tok_b, tok_a, tok_a]
+            text_parts = [p for p in (txt_b, txt_a, txt_a) if p]
+        else:
+            token_parts = [tok_b, tok_a]
+            text_parts = [p for p in (txt_b, txt_a) if p]
+    elif ratio_a <= 0.35:
+        if (len_a + 2 * len_b) <= 450:
+            token_parts = [tok_a, tok_b, tok_b]
+            text_parts = [p for p in (txt_a, txt_b, txt_b) if p]
+        else:
+            token_parts = [tok_a, tok_b]
+            text_parts = [p for p in (txt_a, txt_b) if p]
     else:
-        token_parts = [sec_tok, dom_tok]
-        text_parts = [p for p in (sec_txt, dom_txt) if p]
+        # Vùng cân bằng (36% - 64%): xen kẽ A -> B -> A (hoặc B -> A) sao cho tổng <= 450 tokens
+        # để cả 2 chất giọng cùng góp mặt gần vùng sinh mới (phá thế độc tôn recency bias)
+        if ratio_a >= 0.5:
+            if (2 * len_a + len_b) <= 450 and len_a <= len_b * 1.4:
+                token_parts = [tok_a, tok_b, tok_a]
+                text_parts = [p for p in (txt_a, txt_b, txt_a) if p]
+            else:
+                token_parts = [tok_b, tok_a]
+                text_parts = [p for p in (txt_b, txt_a) if p]
+        else:
+            if (2 * len_b + len_a) <= 450 and len_b <= len_a * 1.4:
+                token_parts = [tok_b, tok_a, tok_b]
+                text_parts = [p for p in (txt_b, txt_a, txt_b) if p]
+            else:
+                token_parts = [tok_a, tok_b]
+                text_parts = [p for p in (txt_a, txt_b) if p]
 
     tokens = torch.cat(token_parts, dim=-1)
     merged_text = " ".join(text_parts).strip() or "Xin chào"
@@ -282,3 +302,141 @@ MIX_LANGUAGE_PRESETS = {
         ("🌸 Philosophical Wisdom", "Every journey begins with a single step, and true wisdom comes from quiet reflection and inner peace."),
     ],
 }
+
+# ==============================================================================
+# VOICE DESIGN PRESETS (100% Độc Quyền — 0% Liên Quan Giọng Gốc)
+# ==============================================================================
+VOICE_DESIGN_PRESETS = [
+    {
+        "id": "blv_north_deep",
+        "label": "🎙️ BLV Bóng Đá Nam Miền Bắc (Trầm dày, chững chạc)",
+        "lang": "vi",
+        "gender": "male",
+        "age": "middle-aged",
+        "pitch": "low pitch",
+        "accent": "northern vietnamese accent",
+        "style": "",
+        "name_hint": "ai_blv_nam_bac_tram",
+    },
+    {
+        "id": "mc_north_energetic",
+        "label": "🔥 MC Tin Nóng Trẻ Sắc Nét (Nam Miền Bắc)",
+        "lang": "vi",
+        "gender": "male",
+        "age": "young adult",
+        "pitch": "moderate pitch",
+        "accent": "northern vietnamese accent",
+        "style": "",
+        "name_hint": "ai_mc_tin_nong_bac",
+    },
+    {
+        "id": "doc_deep_warm",
+        "label": "☕ Giọng Kể Chuyện / Documentary Trầm Sâu",
+        "lang": "vi",
+        "gender": "male",
+        "age": "middle-aged",
+        "pitch": "very low pitch",
+        "accent": "northern vietnamese accent",
+        "style": "",
+        "name_hint": "ai_doc_tram_sau",
+    },
+    {
+        "id": "mc_south_warm",
+        "label": "🌴 MC Nam Miền Nam Gần Gũi, Tự Nhiên",
+        "lang": "vi",
+        "gender": "male",
+        "age": "young adult",
+        "pitch": "moderate pitch",
+        "accent": "southern vietnamese accent",
+        "style": "",
+        "name_hint": "ai_mc_nam_bo",
+    },
+    {
+        "id": "anchor_female_north",
+        "label": "👩 Phát Thanh Viên Nữ Miền Bắc Sắc Nét",
+        "lang": "vi",
+        "gender": "female",
+        "age": "young adult",
+        "pitch": "moderate pitch",
+        "accent": "northern vietnamese accent",
+        "style": "",
+        "name_hint": "ai_ptv_nu_bac",
+    },
+    {
+        "id": "en_us_pro",
+        "label": "🌍 MC Tiếng Anh Mỹ Chuyên Nghiệp (Nam Trầm)",
+        "lang": "en",
+        "gender": "male",
+        "age": "middle-aged",
+        "pitch": "low pitch",
+        "accent": "american accent",
+        "style": "",
+        "name_hint": "ai_en_us_anchor",
+    },
+]
+
+# ==============================================================================
+# MIX VOICE 1-CLICK PRESETS (Neural Re-Synthesis + Studio Mastering)
+# ==============================================================================
+MIX_VOICE_PRESETS = [
+    {
+        "id": "anonymize_pro",
+        "label": "🎭 Ẩn Danh Toàn Diện (Đổi người khác hẳn · Neural Re-Synth)",
+        "mode": "morph",
+        "pitch": -2.4,
+        "formant": 0.90,
+        "speed": 1.0,
+        "ratio": 50,
+        "neural_resynth": True,
+        "studio_mastering": True,
+        "suffix": "_anon",
+    },
+    {
+        "id": "blv_broadcast_deep",
+        "label": "🎙️ BLV Trầm Dày Đài Truyền Hình (Ấm & Sang giọng)",
+        "mode": "morph",
+        "pitch": -1.8,
+        "formant": 0.92,
+        "speed": 1.0,
+        "ratio": 50,
+        "neural_resynth": True,
+        "studio_mastering": True,
+        "suffix": "_blv_deep",
+    },
+    {
+        "id": "breaking_news_bright",
+        "label": "⚡ Tin Nóng Trẻ Sắc Nét (Tươi & Nảy nhịp)",
+        "mode": "morph",
+        "pitch": 1.6,
+        "formant": 1.07,
+        "speed": 1.05,
+        "ratio": 50,
+        "neural_resynth": True,
+        "studio_mastering": True,
+        "suffix": "_bright",
+    },
+    {
+        "id": "story_warm",
+        "label": "📻 Kể Chuyện Trầm Ấm / Documentary",
+        "mode": "morph",
+        "pitch": -2.0,
+        "formant": 0.93,
+        "speed": 0.95,
+        "ratio": 50,
+        "neural_resynth": True,
+        "studio_mastering": True,
+        "suffix": "_warm",
+    },
+    {
+        "id": "hybrid_50_50",
+        "label": "🧪 Lai Trộn Cân Bằng 50/50 Độc Quyền (2 Giọng + Re-Synth)",
+        "mode": "blend",
+        "pitch": -1.0,
+        "formant": 0.95,
+        "speed": 1.0,
+        "ratio": 50,
+        "neural_resynth": True,
+        "studio_mastering": True,
+        "suffix": "_hybrid",
+    },
+]

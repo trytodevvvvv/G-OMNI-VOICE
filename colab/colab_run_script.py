@@ -842,7 +842,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
-SERVER_BUILD_VERSION = "2026.12.23-gomnivoice-vn-en-v14"
+SERVER_BUILD_VERSION = "2026.12.23-gomnivoice-vn-en-v15"
 app = FastAPI(title="G-OmniVoice Studio (VN · EN) Colab Server")
 
 class SynthesisRequest(BaseModel):
@@ -2382,7 +2382,7 @@ def _execute_studio_batch(req: StudioBatchRequest):
                 )
             call_kwargs = {
                 "text": texts,
-                "voice_clone_prompt": prompts,
+                "voice_clone_prompt": prompts if any(p is not None for p in prompts) else None,
                 "speed": speeds,
                 "generation_config": eff_cfg,
                 "language": [_smart_chunk_language(t, resolved_st_lang) for t in texts],
@@ -3450,8 +3450,9 @@ def _start_ssh_fallback_tunnel(port: int):
                 ssh_bin, "-T",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=6",
+                "-o", "TCPKeepAlive=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=4",
                 "-o", "ConnectTimeout=12",
                 "-o", "ExitOnForwardFailure=yes",
                 "-R", f"80:127.0.0.1:{port}",
@@ -3465,8 +3466,9 @@ def _start_ssh_fallback_tunnel(port: int):
                 ssh_bin, "-T",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=6",
+                "-o", "TCPKeepAlive=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=4",
                 "-o", "ConnectTimeout=12",
                 "-o", "ExitOnForwardFailure=yes",
                 "-R", f"80:127.0.0.1:{port}",
@@ -3480,8 +3482,9 @@ def _start_ssh_fallback_tunnel(port: int):
                 ssh_bin, "-T", "-p", "443",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=6",
+                "-o", "TCPKeepAlive=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=4",
                 "-o", "ConnectTimeout=12",
                 "-o", "ExitOnForwardFailure=yes",
                 f"-R0:127.0.0.1:{port}",
@@ -3553,6 +3556,44 @@ def _start_public_tunnel(port: int):
     return None, None, ""
 
 
+def _keep_alive_tunnel_watchdog(port: int, proc, cur_url: str, cur_provider: str):
+    """
+    Watchdog giữ ấm đường hầm (ping /health mỗi 20s) & Tự động hồi sinh link mới nếu Serveo/Localhost.run/Cloudflare
+    bị rớt 502 giữa phiên mà KHÔNG phải tải lại model GPU.
+    """
+    fail_streak = 0
+    while True:
+        time.sleep(20)
+        alive = False
+        if proc is not None and proc.poll() is None:
+            try:
+                hdrs = {"X-Pinggy-No-Screen": "1"} if "pinggy." in (cur_url or "").lower() else {}
+                req_h = urllib.request.Request(f"{cur_url}/health", headers=hdrs)
+                with urllib.request.urlopen(req_h, timeout=8) as resp:
+                    if getattr(resp, "status", 0) == 200:
+                        alive = True
+            except Exception:
+                alive = False
+        if alive:
+            fail_streak = 0
+            continue
+        fail_streak += 1
+        if (proc is not None and proc.poll() is not None) or fail_streak >= 3:
+            print(f"\n⚠️ [Tunnel Watchdog] Đường hầm [{cur_provider}] ({cur_url}) bị gián đoạn / HTTP 502 -> đang tự khởi tạo link mới (giữ nguyên model GPU)...")
+            _terminate_tunnel_proc(proc)
+            new_proc, new_url, new_prov = _start_public_tunnel(port)
+            if new_url:
+                proc, cur_url, cur_provider = new_proc, new_url, new_prov
+                fail_streak = 0
+                print("\n" + "=" * 65)
+                print(f"♻️ ĐÃ HỒI SINH ĐƯỜNG HẦM THÀNH CÔNG! [{cur_provider}] (Model GPU vẫn giữ nguyên)")
+                print(f"👉 DÁN LINK MỚI NÀY VÀO TOOL DESKTOP: {cur_url}")
+                print("=" * 65 + "\n")
+            else:
+                print("❌ [Tunnel Watchdog] Chưa khởi tạo được link mới, sẽ tự thử lại sau 20 giây...")
+                fail_streak = 0
+
+
 tunnel_proc, public_url, tunnel_provider = _start_public_tunnel(API_PORT)
 
 if public_url:
@@ -3560,12 +3601,13 @@ if public_url:
     print(f"🚀 ĐÃ KẾT NỐI G-OMNIVOICE GPU COLAB THÀNH CÔNG! [{tunnel_provider}] (g-group-ai-lab/g-omnivoice · VN Core + EN)")
     print(f"👉 DÁN LINK NÀY VÀO TOOL DESKTOP: {public_url}")
     print("=" * 65 + "\n")
-    print("✅ Đường hầm đã vượt qua kiểm tra DNS sống & /health == 200 OK.")
+    print("✅ Đường hầm đã vượt qua kiểm tra DNS sống & /health == 200 OK (Watchdog giữ ấm 20s + tự hồi sinh đang bật).")
     print("⏳ Server đang chạy ngầm... Giữ tab Colab mở để sử dụng GPU.")
     try:
-        tunnel_proc.wait()
+        _keep_alive_tunnel_watchdog(API_PORT, tunnel_proc, public_url, tunnel_provider)
     except KeyboardInterrupt:
         print("Đã dừng server.")
+        _terminate_tunnel_proc(tunnel_proc)
 else:
     print("❌ Lỗi: Không thể khởi tạo đường hầm công khai sống sau 10 lần thử Cloudflare + 3 kênh dự phòng (localhost.run / serveo / pinggy).")
     print("📋 Chi tiết log Cloudflare (20 dòng cuối):")

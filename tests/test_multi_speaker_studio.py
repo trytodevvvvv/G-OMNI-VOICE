@@ -520,18 +520,49 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertFalse(wf._is_initializing)
         self.assertIsNotNone(wf._cached_voice_names)
 
-        # 2. Verify CreateVoiceDialog 3D Liquid Glass Pill Tab Navigation & MixVoice non-clipped layout
+        # 2. Verify CreateVoiceDialog 3D Liquid Glass Pill Tab Navigation (4 tabs including Voice Design), zero-jump layout & MixVoice presets
         dlg = CreateVoiceDialog()
         self.assertTrue(hasattr(dlg, "btn_subtab_std"))
         self.assertTrue(hasattr(dlg, "btn_subtab_cross"))
         self.assertTrue(hasattr(dlg, "btn_subtab_mix"))
+        self.assertTrue(hasattr(dlg, "btn_subtab_design"))
         self.assertFalse(dlg.subtabs.tabBar().isVisible())
+        self.assertTrue(dlg._centered_once)
+        self.assertFalse(dlg.txt_log.isVisible())
 
         dlg.switch_subtab(2)
         self.assertEqual(dlg.subtabs.currentIndex(), 2)
         self.assertTrue(dlg.btn_subtab_mix.isChecked())
         self.assertFalse(dlg.btn_subtab_std.isChecked())
         self.assertLessEqual(dlg.mix_widget.txt_calib_text.maximumHeight(), 85)
+        self.assertTrue(dlg.mix_widget.chk_neural_resynth.isChecked())
+        self.assertTrue(dlg.mix_widget.chk_studio_mastering.isChecked())
+        self.assertEqual(dlg.mix_widget.src_stack.height(), 106)
+        # Apply 1-click Anonymize preset -> switches smoothly with zero height jump
+        idx_anon = dlg.mix_widget.cb_mix_preset.findData("anonymize_pro")
+        self.assertGreater(idx_anon, 0)
+        dlg.mix_widget.cb_mix_preset.setCurrentIndex(idx_anon)
+        self.assertEqual(dlg.mix_widget.slider_pitch.value(), -24)
+        self.assertEqual(dlg.mix_widget.slider_formant.value(), 90)
+        self.assertEqual(dlg.mix_widget.src_stack.height(), 106)
+
+        # Verify Tab 3: Voice Design AI (100% original voice)
+        dlg.switch_subtab(3)
+        self.assertEqual(dlg.subtabs.currentIndex(), 3)
+        self.assertTrue(dlg.btn_subtab_design.isChecked())
+        inst_str = dlg.design_widget.build_instruct_string()
+        self.assertIn("male", inst_str)
+        self.assertIn("northern vietnamese accent", inst_str)
+        self.assertEqual(len(dlg.design_widget.btn_sel_vars), 3)
+
+        # Verify Collapsible Log drawer toggles cleanly (without requiring visible window)
+        self.assertTrue(dlg.txt_log.isHidden())
+        dlg.btn_toggle_log.setChecked(True)
+        dlg.toggle_log_drawer()
+        self.assertFalse(dlg.txt_log.isHidden())
+        dlg.btn_toggle_log.setChecked(False)
+        dlg.toggle_log_drawer()
+        self.assertTrue(dlg.txt_log.isHidden())
         dlg.close()
 
         # 3. Verify 6-voice and 10-voice Character Roster never clips #5, #6, or #10 at minimum window height (760px)
@@ -776,14 +807,50 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         self.assertEqual(submit_payloads[0]["language"], "Vietnamese")
         self.assertIsNone(submit_payloads[1]["language"])
 
-        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (350/230), Adaptive Batch 64 + OOM Safeguard, Fast ASR Dataset + v14 QA Tuning
-        from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size
+        # Colab & Kaggle run scripts use g-group-ai-lab/g-omnivoice, single-breath chunking (350/230), Adaptive Batch 64 + OOM Safeguard, Fast ASR Dataset + v15 Watchdog & Voice Design
+        from omnivoice.utils.colab_client import EXPECTED_SERVER_VERSION, get_colab_batch_size, ColabClient
         colab_src = load_colab_run_script()
         kaggle_src = load_kaggle_run_script()
-        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.23-gomnivoice-vn-en-v14")
+        self.assertEqual(EXPECTED_SERVER_VERSION, "2026.12.23-gomnivoice-vn-en-v15")
         self.assertEqual(get_colab_batch_size(), 64)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', colab_src)
         self.assertIn(f'SERVER_BUILD_VERSION = "{EXPECTED_SERVER_VERSION}"', kaggle_src)
+        self.assertIn("def _keep_alive_tunnel_watchdog", colab_src)
+        self.assertIn("def _keep_alive_tunnel_watchdog", kaggle_src)
+        self.assertIn("TCPKeepAlive=yes", colab_src)
+        self.assertIn("TCPKeepAlive=yes", kaggle_src)
+        self.assertIn("prompts if any(p is not None for p in prompts) else None", colab_src)
+        self.assertIn("prompts if any(p is not None for p in prompts) else None", kaggle_src)
+        # Serveo 502 error message names Serveo accurately instead of blaming Cloudflare
+        err_serveo = ColabClient.format_colab_http_error(502, "", "https://abc123.serveousercontent.com")
+        self.assertIn("Serveo", err_serveo)
+        self.assertNotIn("trycloudflare.com", err_serveo)
+        # VoiceDesignWorker batch preview runs 3 variants in 1 parallel GPU call (voice_clone_prompt=None / voices_prompts={})
+        import numpy as np
+        from omnivoice.workers.voice_create_workers import VoiceDesignWorker
+        fake_client = MagicMock()
+        fake_client.generate_studio_batch.return_value = [
+            (np.zeros(2400, dtype=np.float32), 24000),
+            (np.zeros(2400, dtype=np.float32), 24000),
+            (np.zeros(2400, dtype=np.float32), 24000),
+        ]
+        vd_worker = VoiceDesignWorker(
+            instruct="male, middle-aged, low pitch, northern vietnamese accent",
+            calib_text="Xin chào quý vị khán giả.",
+            target_lang="vi",
+            num_variants=3,
+            action="preview",
+            colab_client=fake_client,
+        )
+        got_vars = []
+        vd_worker.variants_finished.connect(lambda vs, err: got_vars.append((vs, err)))
+        vd_worker.run()
+        self.assertEqual(len(got_vars), 1)
+        self.assertEqual(got_vars[0][1], "")
+        self.assertEqual(len(got_vars[0][0]), 3)
+        self.assertTrue(fake_client.generate_studio_batch.called)
+        self.assertEqual(fake_client.generate_studio_batch.call_args.kwargs.get("voices_prompts"), {})
+        self.assertFalse(fake_client.generate_studio_batch.call_args.kwargs.get("auto_qa"))
         self.assertIn("_VN_NUMBER_CHAIN_WORDS", colab_src)
         self.assertIn("_VN_NUMBER_CHAIN_WORDS", kaggle_src)
         self.assertIn("_VN_NON_INITIAL_PREV_WORDS", colab_src)
@@ -894,12 +961,12 @@ class TestMultiSpeakerStudioUI(unittest.TestCase):
         )
         from omnivoice.gui.dialogs.create_voice_dialog import CreateVoiceDialog, MixVoiceWidget
 
-        # blend_prompts never truncates mid-word and places dominant voice last
+        # blend_prompts never truncates mid-word and interleaves balanced 50/50 voices (A -> B -> A) in v15
         p_a = VoiceClonePrompt(ref_audio_tokens=torch.ones((8, 100), dtype=torch.long), ref_text="Câu mẫu giọng thứ nhất.", ref_rms=0.08)
         p_b = VoiceClonePrompt(ref_audio_tokens=torch.zeros((8, 80), dtype=torch.long), ref_text="Câu mẫu giọng thứ hai.", ref_rms=0.12)
         blended_eq = blend_prompts(p_a, p_b, ratio_a=0.5)
-        self.assertEqual(blended_eq.ref_text, "Câu mẫu giọng thứ hai. Câu mẫu giọng thứ nhất.")
-        self.assertEqual(blended_eq.ref_audio_tokens.shape[-1], 180)
+        self.assertEqual(blended_eq.ref_text, "Câu mẫu giọng thứ nhất. Câu mẫu giọng thứ hai. Câu mẫu giọng thứ nhất.")
+        self.assertEqual(blended_eq.ref_audio_tokens.shape[-1], 280)
         blended_dom = blend_prompts(p_a, p_b, ratio_a=0.8)
         self.assertEqual(blended_dom.ref_text, "Câu mẫu giọng thứ hai. Câu mẫu giọng thứ nhất. Câu mẫu giọng thứ nhất.")
         self.assertEqual(blended_dom.ref_audio_tokens.shape[-1], 280)

@@ -9,6 +9,7 @@ from omnivoice.workers.voice_create_workers import (
     VoicePrepareWorker,
     CrossLingualVoiceWorker,
     MixVoiceWorker,
+    VoiceDesignWorker,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "VoicePrepareWorker",
     "CrossLingualVoiceWorker",
     "MixVoiceWorker",
+    "VoiceDesignWorker",
 ]

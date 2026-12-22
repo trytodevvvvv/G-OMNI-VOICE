@@ -16,13 +16,13 @@ try:
 except ImportError:
     winsound = None
 
-from PySide6.QtCore import Qt, Signal, QTimer, QUrl
+from PySide6.QtCore import Qt, Signal, QTimer, QUrl, QObject, QEvent
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QSlider, QCheckBox,
     QProgressBar, QTabWidget, QScrollArea, QFileDialog, QMessageBox, QFrame,
-    QGroupBox, QButtonGroup, QAbstractItemView, QSizePolicy
+    QGroupBox, QButtonGroup, QAbstractItemView, QSizePolicy, QStackedWidget
 )
 
 from omnivoice.gui.styles import (
@@ -37,12 +37,30 @@ from omnivoice.utils.colab_client import (
 )
 from omnivoice.workers import (
     VoiceCreateWorker, VoicePrepareWorker, CrossLingualVoiceWorker,
-    MixVoiceWorker, ColabPingWorker
+    MixVoiceWorker, VoiceDesignWorker, ColabPingWorker
 )
 from omnivoice.utils.voice_utils import (
     morph_audio, blend_prompts, detect_text_language, detect_voice_language,
-    MIX_LANGUAGE_PRESETS, EMOTION_INSTRUCT_MAP, load_voice_prompt_cached
+    MIX_LANGUAGE_PRESETS, EMOTION_INSTRUCT_MAP, load_voice_prompt_cached,
+    VOICE_DESIGN_PRESETS, MIX_VOICE_PRESETS, sanitize_instruct_input
 )
+
+
+class _DialogWheelGuard(QObject):
+    """Khóa lăn chuột làm đổi nhầm giá trị QComboBox / QSlider trong hộp thoại Tạo Giọng."""
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
+def _single_line_status(msg: str, max_chars: int = 118) -> str:
+    """Rút gọn thông báo lỗi/trạng thái về đúng 1 dòng sạch để không bao giờ đẩy vỡ khung UI."""
+    first = next((ln.strip() for ln in (msg or "").splitlines() if ln.strip()), "")
+    if len(first) > max_chars:
+        return first[: max_chars - 1].rstrip() + "…"
+    return first
 
 TARGET_LANGUAGES = [
     ("Vietnamese (Tiếng Việt - Core)", "vi"),
@@ -87,10 +105,11 @@ class CompactComboBox(QComboBox):
 class CrossLingualVoiceWidget(QWidget):
     voice_profile_saved = Signal(str)
 
-    def __init__(self, colab_client_getter, log_func=None, parent=None):
+    def __init__(self, colab_client_getter, log_func=None, progress_func=None, parent=None):
         super().__init__(parent)
         self.colab_client_getter = colab_client_getter
         self.log_func = log_func or (lambda msg: None)
+        self.progress_func = progress_func or (lambda pct, msg="": None)
         self.worker = None
         self.cached_waveform = None
         self.cached_sr = 24000
@@ -361,12 +380,14 @@ class CrossLingualVoiceWidget(QWidget):
         self.btn_preview = QPushButton("🎧 Tạo Mẫu && Nghe Thử")
         self.btn_preview.setProperty("class", "btnSecondary")
         self.btn_preview.setMinimumHeight(32)
+        self.btn_preview.setMinimumWidth(165)
         self.btn_preview.clicked.connect(self.start_preview)
         prev_row.addWidget(self.btn_preview)
 
         self.btn_play = QPushButton("▶ Nghe Thử")
         self.btn_play.setProperty("class", "btnSecondary")
         self.btn_play.setMinimumHeight(32)
+        self.btn_play.setMinimumWidth(98)
         self.btn_play.setEnabled(False)
         self.btn_play.clicked.connect(self.toggle_play_preview)
         prev_row.addWidget(self.btn_play)
@@ -411,15 +432,14 @@ class CrossLingualVoiceWidget(QWidget):
         save_btn_row.addWidget(self.btn_stop)
         out_layout.addLayout(save_btn_row)
 
-        # Feedback & progress
+        # Feedback (fixed 1-line height -> 0 layout jump; progress routed to unified dialog bar)
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
-        out_layout.addWidget(self.progress_bar)
 
-        self.lbl_feedback = QLabel("")
-        self.lbl_feedback.setWordWrap(True)
-        self.lbl_feedback.setStyleSheet("font-weight: bold; font-size: 11px;")
+        self.lbl_feedback = QLabel("Sẵn sàng chuyển ngữ giọng mẫu.")
+        self.lbl_feedback.setFixedHeight(28)
+        self.lbl_feedback.setStyleSheet("color: #64748b; font-weight: 600; font-size: 11px;")
         out_layout.addWidget(self.lbl_feedback)
         out_layout.addStretch()
 
@@ -507,9 +527,10 @@ class CrossLingualVoiceWidget(QWidget):
             self.btn_play.setEnabled(False)
 
     def show_feedback(self, msg, error=False):
-        color = "#ef4444" if error else "#10b981"
-        self.lbl_feedback.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 12px;")
-        self.lbl_feedback.setText(msg)
+        color = "#f43f5e" if error else "#34d399"
+        self.lbl_feedback.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 11px;")
+        self.lbl_feedback.setText(_single_line_status(msg))
+        self.lbl_feedback.setToolTip(msg or "")
         self.log(msg)
 
     def start_preview(self):
@@ -537,9 +558,8 @@ class CrossLingualVoiceWidget(QWidget):
         self.btn_preview.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.progress_bar.setValue(20)
-        self.progress_bar.show()
-        self.lbl_preview_status.setText("⏳ Đang sinh âm thanh mẫu trên Colab GPU...")
+        self.progress_func(20, "Cross-lingual: Đang sinh âm thanh mẫu...")
+        self.lbl_preview_status.setText("⏳ Đang sinh mẫu trên Colab GPU...")
         self.show_feedback("⏳ Đang sinh âm thanh mẫu đa ngữ...")
 
         target_lang = self.cb_target_lang.currentData() or "en"
@@ -566,15 +586,15 @@ class CrossLingualVoiceWidget(QWidget):
         self.worker.start()
 
     def on_worker_progress(self, percent, step, msg):
-        self.progress_bar.setValue(percent)
-        self.lbl_preview_status.setText(f"⏳ {step}: {msg}")
+        self.progress_func(percent, f"[Cross-lingual] {step}: {msg}")
+        self.lbl_preview_status.setText(_single_line_status(f"⏳ {step}: {msg}", 52))
         self.log(f"[Cross-lingual] {step}: {msg}")
 
     def on_preview_finished(self, waveform, sr, error):
         self.btn_preview.setEnabled(True)
         self.btn_save.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.progress_bar.hide()
+        self.progress_func(0 if error else 100, "Lỗi tạo mẫu" if error else "Đã tạo mẫu Cross-lingual")
 
         if error:
             self.lbl_preview_status.setText("❌ Lỗi tạo mẫu")
@@ -680,8 +700,7 @@ class CrossLingualVoiceWidget(QWidget):
         self.btn_preview.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.progress_bar.setValue(30)
-        self.progress_bar.show()
+        self.progress_func(30, f"Cross-lingual: Đang lưu '{new_name}'...")
         self.show_feedback(f"⏳ Đang xử lý và lưu Voice Profile '{new_name}'...")
 
         target_lang = self.cb_target_lang.currentData() or "en"
@@ -713,7 +732,7 @@ class CrossLingualVoiceWidget(QWidget):
         self.btn_preview.setEnabled(True)
         self.btn_save.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.progress_bar.hide()
+        self.progress_func(0 if error else 100, "Lỗi lưu profile" if error else f"Đã lưu '{voice_name}'")
 
         if error:
             self.show_feedback(f"❌ Lỗi lưu profile: {error}", error=True)
@@ -730,7 +749,7 @@ class CrossLingualVoiceWidget(QWidget):
             self.btn_preview.setEnabled(True)
             self.btn_save.setEnabled(True)
             self.btn_stop.setEnabled(False)
-            self.progress_bar.hide()
+            self.progress_func(0, "Đã dừng")
             self.show_feedback("⏹ Đã dừng tác vụ bởi người dùng.")
 
 
@@ -752,10 +771,11 @@ class MixVoiceWidget(QWidget):
         ("Whisper (Thì thầm truyền cảm)", "whisper"),
     ]
 
-    def __init__(self, colab_client_getter, log_func=None, parent=None):
+    def __init__(self, colab_client_getter, log_func=None, progress_func=None, parent=None):
         super().__init__(parent)
         self.colab_client_getter = colab_client_getter
         self.log_func = log_func or (lambda msg: None)
+        self.progress_func = progress_func or (lambda pct, msg="": None)
         self.worker = None
         self.cached_waveform = None
         self.cached_sr = 24000
@@ -823,24 +843,41 @@ class MixVoiceWidget(QWidget):
         btn_mode_layout.addStretch()
         mode_layout.addLayout(btn_mode_layout)
 
-        # Mode explanation tip
-        self.lbl_mode_tip = QLabel("🎭 Biến thể 1 giọng: Tùy biến cao độ Pitch, âm sắc Formant và phong cách để đổi màu giọng gốc.")
-        self.lbl_mode_tip.setWordWrap(True)
+        # Mode explanation tip + 1-Click Preset Row
+        preset_quick_row = QHBoxLayout()
+        lbl_qpre = QLabel("⚡ Preset 1-Click:")
+        lbl_qpre.setMinimumWidth(98)
+        lbl_qpre.setStyleSheet("font-weight: 600; color: #94a3b8; font-size: 11px;")
+        preset_quick_row.addWidget(lbl_qpre)
+
+        self.cb_mix_preset = CompactComboBox()
+        self.cb_mix_preset.addItem("🎛️ Tùy chỉnh thủ công (Custom)", "")
+        for p_item in MIX_VOICE_PRESETS:
+            self.cb_mix_preset.addItem(p_item["label"], p_item["id"])
+        self.cb_mix_preset.currentIndexChanged.connect(self.apply_mix_preset)
+        preset_quick_row.addWidget(self.cb_mix_preset, stretch=1)
+        mode_layout.addLayout(preset_quick_row)
+
+        self.lbl_mode_tip = QLabel("🎭 Biến thể Neural: Dịch Pitch/Formant + AI tái tổng hợp dây thanh quản mới (xóa méo giọng).")
+        self.lbl_mode_tip.setFixedHeight(18)
         self.lbl_mode_tip.setStyleSheet(f"color: {get_theme_tokens()['accent_text']}; font-size: 11px;")
         mode_layout.addWidget(self.lbl_mode_tip)
         left_col.addWidget(mode_box, 0)
 
-        # 2. Voice Source Box (Container for Morph & Blend controls)
+        # 2. Voice Source Box (QStackedWidget fixed height -> ZERO vertical jump when toggling Morph <-> Blend)
         self.src_box = QGroupBox("2. Thiết Lập Giọng Nguồn (Voice Source)")
         self.src_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         src_layout = QVBoxLayout(self.src_box)
         src_layout.setContentsMargins(10, 4, 10, 6)
-        src_layout.setSpacing(6)
+        src_layout.setSpacing(4)
 
-        # --- Sub-widget Morph Source (1 Voice) ---
+        self.src_stack = QStackedWidget()
+        self.src_stack.setFixedHeight(106)
+
+        # --- Page 0: Morph Source (1 Voice) ---
         self.widget_morph_src = QWidget()
         morph_src_layout = QVBoxLayout(self.widget_morph_src)
-        morph_src_layout.setContentsMargins(0, 0, 0, 0)
+        morph_src_layout.setContentsMargins(0, 2, 0, 2)
         morph_src_layout.setSpacing(6)
 
         morph_row = QHBoxLayout()
@@ -854,11 +891,13 @@ class MixVoiceWidget(QWidget):
         morph_row.addWidget(self.cb_morph_voice, stretch=1)
 
         btn_refresh_m = QPushButton("🔄")
+        btn_refresh_m.setFixedWidth(32)
         btn_refresh_m.setToolTip("Làm mới danh sách voice")
         btn_refresh_m.clicked.connect(self.refresh_source_voices)
         morph_row.addWidget(btn_refresh_m)
 
         self.btn_play_morph_src = QPushButton("▶ Nghe Gốc")
+        self.btn_play_morph_src.setMinimumWidth(92)
         self.btn_play_morph_src.setProperty("class", "btnSecondary")
         self.btn_play_morph_src.clicked.connect(lambda: self.toggle_play_voice(self.cb_morph_voice, self.btn_play_morph_src))
         morph_row.addWidget(self.btn_play_morph_src)
@@ -876,13 +915,14 @@ class MixVoiceWidget(QWidget):
         self.cb_instruct.currentIndexChanged.connect(lambda: self.invalidate_cache())
         instruct_row.addWidget(self.cb_instruct, stretch=1)
         morph_src_layout.addLayout(instruct_row)
-        src_layout.addWidget(self.widget_morph_src)
+        morph_src_layout.addStretch()
+        self.src_stack.addWidget(self.widget_morph_src)
 
-        # --- Sub-widget Blend Source (2 Voices) ---
+        # --- Page 1: Blend Source (2 Voices) ---
         self.widget_blend_src = QWidget()
         blend_src_layout = QVBoxLayout(self.widget_blend_src)
-        blend_src_layout.setContentsMargins(0, 0, 0, 0)
-        blend_src_layout.setSpacing(6)
+        blend_src_layout.setContentsMargins(0, 2, 0, 2)
+        blend_src_layout.setSpacing(5)
 
         # Voice A row
         row_a = QHBoxLayout()
@@ -894,6 +934,7 @@ class MixVoiceWidget(QWidget):
         self.cb_voice_a.currentIndexChanged.connect(self.on_blend_voice_changed)
         row_a.addWidget(self.cb_voice_a, stretch=1)
         self.btn_play_a = QPushButton("▶ Nghe A")
+        self.btn_play_a.setMinimumWidth(84)
         self.btn_play_a.setProperty("class", "btnSecondary")
         self.btn_play_a.clicked.connect(lambda: self.toggle_play_voice(self.cb_voice_a, self.btn_play_a))
         row_a.addWidget(self.btn_play_a)
@@ -909,6 +950,7 @@ class MixVoiceWidget(QWidget):
         self.cb_voice_b.currentIndexChanged.connect(lambda: self.auto_suggest_name())
         row_b.addWidget(self.cb_voice_b, stretch=1)
         self.btn_play_b = QPushButton("▶ Nghe B")
+        self.btn_play_b.setMinimumWidth(84)
         self.btn_play_b.setProperty("class", "btnSecondary")
         self.btn_play_b.clicked.connect(lambda: self.toggle_play_voice(self.cb_voice_b, self.btn_play_b))
         row_b.addWidget(self.btn_play_b)
@@ -932,8 +974,9 @@ class MixVoiceWidget(QWidget):
         ratio_row.addWidget(self.lbl_ratio_val)
         blend_src_layout.addLayout(ratio_row)
 
-        self.widget_blend_src.hide()
-        src_layout.addWidget(self.widget_blend_src)
+        self.src_stack.addWidget(self.widget_blend_src)
+        self.src_stack.setCurrentIndex(0)
+        src_layout.addWidget(self.src_stack)
         left_col.addWidget(self.src_box, 0)
 
         # 3. Acoustic Morphing & DSP Controls Box
@@ -1012,16 +1055,27 @@ class MixVoiceWidget(QWidget):
         guidance_row.addWidget(self.lbl_guidance_val)
         grid_ac.addLayout(guidance_row, 3, 1)
 
-        # Checkboxes
-        enh_row = QHBoxLayout()
-        enh_row.setSpacing(12)
+        # Checkboxes (2x2 Grid: Denoise, RMS, Neural Re-Synthesis, Studio Mastering)
+        chk_grid = QGridLayout()
+        chk_grid.setHorizontalSpacing(10)
+        chk_grid.setVerticalSpacing(6)
         self.chk_denoise = QCheckBox("AI Denoise && Clean Reverb")
         self.chk_denoise.setChecked(True)
-        enh_row.addWidget(self.chk_denoise)
+        chk_grid.addWidget(self.chk_denoise, 0, 0)
         self.chk_preprocess = QCheckBox("Loudness Leveling (RMS)")
         self.chk_preprocess.setChecked(True)
-        enh_row.addWidget(self.chk_preprocess)
-        grid_ac.addLayout(enh_row, 4, 0, 1, 2)
+        chk_grid.addWidget(self.chk_preprocess, 0, 1)
+        self.chk_neural_resynth = QCheckBox("🧠 AI Neural Re-Synthesis")
+        self.chk_neural_resynth.setChecked(True)
+        self.chk_neural_resynth.setToolTip("Tái tổng hợp lại dây thanh quản bằng AI sau khi dịch Pitch/Formant -> xóa sạch tiếng méo robot, đổi người tự nhiên.")
+        self.chk_neural_resynth.toggled.connect(lambda: self.invalidate_cache())
+        chk_grid.addWidget(self.chk_neural_resynth, 1, 0)
+        self.chk_studio_mastering = QCheckBox("🌟 AI Studio Mastering")
+        self.chk_studio_mastering.setChecked(True)
+        self.chk_studio_mastering.setToolTip("Áp dụng EQ ấm lồng ngực + trong giọng chuẩn phòng thu khi tạo & lưu profile mới.")
+        self.chk_studio_mastering.toggled.connect(lambda: self.invalidate_cache())
+        chk_grid.addWidget(self.chk_studio_mastering, 1, 1)
+        grid_ac.addLayout(chk_grid, 4, 0, 1, 2)
 
         acoustic_layout.addLayout(grid_ac)
         acoustic_layout.addStretch()
@@ -1102,12 +1156,14 @@ class MixVoiceWidget(QWidget):
         self.btn_preview = QPushButton("🎧 Tạo Mẫu && Nghe Thử")
         self.btn_preview.setProperty("class", "btnSecondary")
         self.btn_preview.setMinimumHeight(32)
+        self.btn_preview.setMinimumWidth(165)
         self.btn_preview.clicked.connect(self.start_preview)
         prev_row.addWidget(self.btn_preview)
 
         self.btn_play = QPushButton("▶ Nghe Thử")
         self.btn_play.setProperty("class", "btnSecondary")
         self.btn_play.setMinimumHeight(32)
+        self.btn_play.setMinimumWidth(98)
         self.btn_play.setEnabled(False)
         self.btn_play.clicked.connect(self.toggle_play_preview)
         prev_row.addWidget(self.btn_play)
@@ -1152,11 +1208,10 @@ class MixVoiceWidget(QWidget):
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
-        out_layout.addWidget(self.progress_bar)
 
-        self.lbl_feedback = QLabel("")
-        self.lbl_feedback.setWordWrap(True)
-        self.lbl_feedback.setStyleSheet("font-weight: bold; font-size: 11px;")
+        self.lbl_feedback = QLabel("Chọn Preset 1-Click hoặc tinh chỉnh thông số rồi bấm Tạo Mẫu.")
+        self.lbl_feedback.setFixedHeight(28)
+        self.lbl_feedback.setStyleSheet("color: #64748b; font-weight: 600; font-size: 11px;")
         out_layout.addWidget(self.lbl_feedback)
         out_layout.addStretch()
 
@@ -1207,18 +1262,39 @@ class MixVoiceWidget(QWidget):
             self.txt_calib_text.setText(base_presets[0][1])
         self.invalidate_cache()
 
+    def apply_mix_preset(self):
+        pid = self.cb_mix_preset.currentData() or ""
+        if not pid:
+            return
+        preset = next((p for p in MIX_VOICE_PRESETS if p["id"] == pid), None)
+        if not preset:
+            return
+        if preset["mode"] == "blend":
+            self.btn_mode_blend.setChecked(True)
+        else:
+            self.btn_mode_morph.setChecked(True)
+        self.slider_pitch.setValue(int(round(preset["pitch"] * 10)))
+        self.slider_formant.setValue(int(round(preset["formant"] * 100)))
+        self.slider_speed.setValue(int(round(preset["speed"] * 10)))
+        self.slider_ratio.setValue(int(preset.get("ratio", 50)))
+        self.chk_neural_resynth.setChecked(bool(preset.get("neural_resynth", True)))
+        self.chk_studio_mastering.setChecked(bool(preset.get("studio_mastering", True)))
+        base_v = (self.cb_morph_voice.currentText() if preset["mode"] == "morph" else self.cb_voice_a.currentText()).strip()
+        if base_v:
+            self.txt_new_name.setText(f"{base_v}{preset.get('suffix', '_mix')}")
+        self.show_feedback(f"⚡ Đã áp dụng preset: {preset['label']}")
+
     def on_mode_changed(self):
         is_morph = self.btn_mode_morph.isChecked()
-        self.widget_morph_src.setVisible(is_morph)
-        self.widget_blend_src.setVisible(not is_morph)
+        self.src_stack.setCurrentIndex(0 if is_morph else 1)
         if is_morph:
-            self.lbl_mode_tip.setText("🎭 Biến thể 1 giọng: Tùy biến cao độ Pitch, âm sắc Formant và phong cách để đổi màu giọng gốc.")
+            self.lbl_mode_tip.setText("🎭 Biến thể Neural: Dịch Pitch/Formant + AI tái tổng hợp dây thanh quản mới (xóa méo giọng).")
             v = self.cb_morph_voice.currentText().strip()
             if v:
                 code, disp = detect_voice_language(v)
                 self.update_active_language(code, disp)
         else:
-            self.lbl_mode_tip.setText("🧪 Lai trộn 2 giọng: Hòa trộn đặc tính âm học của Giọng A và Giọng B theo tỷ lệ phần trăm.")
+            self.lbl_mode_tip.setText("🧪 Lai trộn 2 giọng: Cân bằng tỷ lệ âm học A/B + AI Neural Re-Synthesis ra chất giọng lai mới.")
             va = self.cb_voice_a.currentText().strip()
             if va:
                 code, disp = detect_voice_language(va)
@@ -1334,8 +1410,11 @@ class MixVoiceWidget(QWidget):
         self.auto_suggest_name()
 
     def show_feedback(self, msg, error=False):
-        self.lbl_feedback.setText(msg)
+        self.lbl_feedback.setText(_single_line_status(msg))
+        self.lbl_feedback.setToolTip(msg or "")
         self.lbl_feedback.setStyleSheet(f"color: {'#f43f5e' if error else '#34d399'}; font-weight: bold; font-size: 11px;")
+        if msg:
+            self.log(f"[Mix Voice] {msg}")
 
     def toggle_play_voice(self, combo, btn):
         import winsound
@@ -1410,10 +1489,9 @@ class MixVoiceWidget(QWidget):
         self.btn_preview.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.progress_bar.setValue(15)
-        self.progress_bar.show()
-        self.lbl_preview_status.setText("⏳ Đang sinh mẫu Mix Voice trên Colab GPU...")
-        self.show_feedback("⏳ Đang xử lý âm thanh mẫu...")
+        self.progress_func(15, "Mix Voice: Đang sinh mẫu trên Colab GPU...")
+        self.lbl_preview_status.setText("⏳ Đang xử lý Mix Voice...")
+        self.show_feedback("⏳ Đang sinh mẫu & AI Neural Re-Synthesis...")
 
         pitch = self.slider_pitch.value() / 10.0
         formant = self.slider_formant.value() / 100.0
@@ -1442,26 +1520,28 @@ class MixVoiceWidget(QWidget):
             new_voice_name="",
             action="preview",
             colab_client=client,
-            num_step=50,
-            target_lang=target_lang
+            num_step=32,
+            target_lang=target_lang,
+            neural_resynth=self.chk_neural_resynth.isChecked(),
+            studio_mastering=self.chk_studio_mastering.isChecked(),
         )
         self.worker.progress.connect(self.on_worker_progress)
         self.worker.preview_finished.connect(self.on_preview_finished)
         self.worker.start()
 
     def on_worker_progress(self, percent, step, msg):
-        self.progress_bar.setValue(percent)
-        self.lbl_preview_status.setText(f"⏳ {step}: {msg}")
+        self.progress_func(percent, f"[Mix Voice] {step}: {msg}")
+        self.lbl_preview_status.setText(_single_line_status(f"⏳ {step}: {msg}", 48))
         self.log(f"[Mix Voice] {step}: {msg}")
 
     def on_preview_finished(self, waveform, sr, error):
         self.btn_preview.setEnabled(True)
         self.btn_save.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.progress_bar.hide()
+        self.progress_func(0 if error else 100, "Mix Voice: Lỗi tạo mẫu" if error else "Mix Voice: Đã tạo mẫu xong")
 
         if error:
-            self.lbl_preview_status.setText("❌ Lỗi tạo mẫu")
+            self.lbl_preview_status.setText("❌ Lỗi tạo mẫu (xem Log)")
             self.show_feedback(f"❌ Lỗi tạo mẫu: {error}", error=True)
         else:
             if len(waveform) > 0:
@@ -1473,8 +1553,8 @@ class MixVoiceWidget(QWidget):
                 sf.write(self.preview_wav_path, waveform, sr)
                 self.btn_play.setEnabled(True)
                 dur = len(waveform) / sr
-                self.lbl_preview_status.setText(f"✅ Đã tạo mẫu ({dur:.1f}s) - Bấm 'Nghe Thử' để kiểm tra")
-                self.show_feedback("✅ Tạo mẫu thành công! Bạn có thể nghe thử trước khi lưu profile.")
+                self.lbl_preview_status.setText(f"✅ Đã tạo mẫu ({dur:.1f}s) — Bấm Nghe Thử")
+                self.show_feedback("✅ Tạo mẫu thành công! Bấm Nghe Thử trước khi lưu profile.")
 
     def start_save(self):
         new_name = self.txt_new_name.text().strip()
@@ -1508,8 +1588,7 @@ class MixVoiceWidget(QWidget):
         self.btn_preview.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.progress_bar.setValue(25)
-        self.progress_bar.show()
+        self.progress_func(25, f"Mix Voice: Đang lưu '{new_name}'...")
         self.show_feedback(f"⏳ Đang xử lý và lưu Voice Profile '{new_name}'...")
 
         pitch = self.slider_pitch.value() / 10.0
@@ -1541,8 +1620,10 @@ class MixVoiceWidget(QWidget):
             colab_client=client,
             cached_waveform=self.cached_waveform,
             cached_sr=self.cached_sr,
-            num_step=50,
-            target_lang=target_lang
+            num_step=32,
+            target_lang=target_lang,
+            neural_resynth=self.chk_neural_resynth.isChecked(),
+            studio_mastering=self.chk_studio_mastering.isChecked(),
         )
         self.worker.progress.connect(self.on_worker_progress)
         self.worker.finished.connect(self.on_save_finished)
@@ -1552,12 +1633,12 @@ class MixVoiceWidget(QWidget):
         self.btn_preview.setEnabled(True)
         self.btn_save.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.progress_bar.hide()
+        self.progress_func(0 if error else 100, "Mix Voice: Lỗi lưu" if error else f"Đã lưu '{voice_name}'")
 
         if error:
             self.show_feedback(f"❌ Lỗi lưu profile: {error}", error=True)
         else:
-            self.show_feedback(f"✅ Đã tạo & lưu thành công Voice Profile: '{voice_name}'! Voice đã sẵn sàng sử dụng ở tất cả Workflow.")
+            self.show_feedback(f"✅ Đã tạo & lưu thành công Voice Profile: '{voice_name}'!")
             self.refresh_source_voices(newly_created_voice=voice_name)
             self.voice_profile_saved.emit(voice_name)
 
@@ -1569,7 +1650,520 @@ class MixVoiceWidget(QWidget):
             self.btn_preview.setEnabled(True)
             self.btn_save.setEnabled(True)
             self.btn_stop.setEnabled(False)
-            self.progress_bar.hide()
+            self.progress_func(0, "Đã dừng")
+            self.show_feedback("⏹ Đã dừng tác vụ bởi người dùng.")
+
+
+# ==============================================================================
+# VOICE DESIGN STUDIO (100% ĐỘC QUYỀN — 0% LIÊN QUAN GIỌNG GỐC)
+# ==============================================================================
+
+class VoiceDesignWidget(QWidget):
+    voice_profile_saved = Signal(str)
+
+    GENDER_OPTIONS = [
+        ("Nam (Male)", "male"),
+        ("Nữ (Female)", "female"),
+    ]
+    AGE_OPTIONS = [
+        ("Thanh niên trẻ (Young Adult)", "young adult"),
+        ("Trung niên chững chạc (Middle-aged)", "middle-aged"),
+        ("Cao tuổi ấm áp (Elderly)", "elderly"),
+        ("Thiếu niên (Teenager)", "teenager"),
+    ]
+    PITCH_OPTIONS = [
+        ("Rất trầm (Very Low Pitch)", "very low pitch"),
+        ("Trầm ấm (Low Pitch)", "low pitch"),
+        ("Vừa tự nhiên (Moderate Pitch)", "moderate pitch"),
+        ("Cao sáng (High Pitch)", "high pitch"),
+        ("Rất cao (Very High Pitch)", "very high pitch"),
+    ]
+    STYLE_OPTIONS = [
+        ("Chuẩn tự nhiên (Standard)", ""),
+        ("Thì thầm truyền cảm (Whisper)", "whisper"),
+    ]
+
+    def __init__(self, colab_client_getter, log_func=None, progress_func=None, parent=None):
+        super().__init__(parent)
+        self.colab_client_getter = colab_client_getter
+        self.log_func = log_func or (lambda msg: None)
+        self.progress_func = progress_func or (lambda pct, msg="": None)
+        self.worker = None
+        self.variants = []           # [(waveform_int16, sr), ...]
+        self.variant_paths = []      # [wav_path_a, wav_path_b, wav_path_c]
+        self.selected_idx = 0
+        self.playing_idx = -1
+        self.init_ui()
+
+    def get_client(self):
+        if callable(self.colab_client_getter):
+            return self.colab_client_getter()
+        return self.colab_client_getter
+
+    def log(self, msg):
+        self.log_func(msg)
+
+    def init_ui(self):
+        main_layout = QVBoxLayout(self)
+        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(6, 6, 6, 6)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
+
+        # ================= LEFT COLUMN: Preset & 5-Dimension Persona =================
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+
+        preset_box = QGroupBox("1. ⚡ Preset Nhân Vật AI Độc Quyền (1-Click · 0% Giọng Gốc)")
+        preset_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        p_lay = QVBoxLayout(preset_box)
+        p_lay.setContentsMargins(10, 6, 10, 8)
+        p_lay.setSpacing(5)
+
+        self.cb_preset = CompactComboBox()
+        for p_item in VOICE_DESIGN_PRESETS:
+            self.cb_preset.addItem(p_item["label"], p_item["id"])
+        self.cb_preset.currentIndexChanged.connect(self.apply_design_preset)
+        p_lay.addWidget(self.cb_preset)
+
+        t = get_theme_tokens()
+        lbl_zero = QLabel("✨ Sinh nhân vật hoàn toàn mới bằng AI — không lấy mẫu từ bất kỳ ai, không lo nhận diện hay bản quyền giọng.")
+        lbl_zero.setFixedHeight(18)
+        lbl_zero.setStyleSheet(f"color: {t['accent_text']}; font-size: 11px;")
+        p_lay.addWidget(lbl_zero)
+        left_col.addWidget(preset_box)
+
+        dim_box = QGroupBox("2. 🧬 Tùy Chỉnh 5 Chiều Nhân Vật AI (G-OmniVoice Design)")
+        dim_lay = QVBoxLayout(dim_box)
+        dim_lay.setContentsMargins(10, 8, 10, 10)
+        dim_lay.setSpacing(7)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(7)
+
+        def _mk_lbl(txt):
+            lb = QLabel(txt)
+            lb.setMinimumWidth(92)
+            lb.setStyleSheet("font-weight: 600; color: #94a3b8;")
+            return lb
+
+        grid.addWidget(_mk_lbl("Ngôn ngữ:"), 0, 0)
+        self.cb_lang = CompactComboBox()
+        self.cb_lang.addItem("🇻🇳 Tiếng Việt (Core)", "vi")
+        self.cb_lang.addItem("🇬🇧 Tiếng Anh (English)", "en")
+        self.cb_lang.currentIndexChanged.connect(self.on_lang_changed)
+        grid.addWidget(self.cb_lang, 0, 1)
+
+        grid.addWidget(_mk_lbl("Giới tính:"), 1, 0)
+        self.cb_gender = CompactComboBox()
+        for lbl, val in self.GENDER_OPTIONS:
+            self.cb_gender.addItem(lbl, val)
+        self.cb_gender.currentIndexChanged.connect(self.on_param_changed)
+        grid.addWidget(self.cb_gender, 1, 1)
+
+        grid.addWidget(_mk_lbl("Độ tuổi:"), 2, 0)
+        self.cb_age = CompactComboBox()
+        for lbl, val in self.AGE_OPTIONS:
+            self.cb_age.addItem(lbl, val)
+        self.cb_age.currentIndexChanged.connect(self.on_param_changed)
+        grid.addWidget(self.cb_age, 2, 1)
+
+        grid.addWidget(_mk_lbl("Cao độ:"), 3, 0)
+        self.cb_pitch = CompactComboBox()
+        for lbl, val in self.PITCH_OPTIONS:
+            self.cb_pitch.addItem(lbl, val)
+        self.cb_pitch.currentIndexChanged.connect(self.on_param_changed)
+        grid.addWidget(self.cb_pitch, 3, 1)
+
+        grid.addWidget(_mk_lbl("Vùng miền:"), 4, 0)
+        self.cb_accent = CompactComboBox()
+        self.cb_accent.currentIndexChanged.connect(self.on_param_changed)
+        grid.addWidget(self.cb_accent, 4, 1)
+
+        grid.addWidget(_mk_lbl("Phong cách:"), 5, 0)
+        self.cb_style = CompactComboBox()
+        for lbl, val in self.STYLE_OPTIONS:
+            self.cb_style.addItem(lbl, val)
+        self.cb_style.currentIndexChanged.connect(self.on_param_changed)
+        grid.addWidget(self.cb_style, 5, 1)
+
+        grid.addWidget(_mk_lbl("Tốc độ đọc:"), 6, 0)
+        sp_row = QHBoxLayout()
+        self.slider_speed = QSlider(Qt.Horizontal)
+        self.slider_speed.setRange(8, 13)
+        self.slider_speed.setValue(10)
+        self.lbl_speed_val = QLabel("1.0x")
+        self.lbl_speed_val.setFixedWidth(40)
+        self.lbl_speed_val.setStyleSheet(f"font-weight: bold; color: {t['accent_text']};")
+        self.slider_speed.valueChanged.connect(lambda v: self.lbl_speed_val.setText(f"{v/10.0:.1f}x"))
+        sp_row.addWidget(self.slider_speed, stretch=1)
+        sp_row.addWidget(self.lbl_speed_val)
+        grid.addLayout(sp_row, 6, 1)
+
+        self.chk_studio_mastering = QCheckBox("🌟 AI Studio Vocal Mastering khi khóa .pt (Ấm dày chuẩn phòng thu)")
+        self.chk_studio_mastering.setChecked(True)
+        grid.addWidget(self.chk_studio_mastering, 7, 0, 1, 2)
+
+        dim_lay.addLayout(grid)
+
+        self.lbl_instruct_preview = QLabel("")
+        self.lbl_instruct_preview.setFixedHeight(26)
+        self.lbl_instruct_preview.setStyleSheet(f"""
+            background-color: {t['accent_bg']};
+            color: {t['accent_text']};
+            border: 1px solid {t['accent_border']};
+            border-radius: 6px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-family: Consolas, monospace;
+        """)
+        dim_lay.addWidget(self.lbl_instruct_preview)
+        dim_lay.addStretch()
+        left_col.addWidget(dim_box, 1)
+
+        # ================= RIGHT COLUMN: Calibration & 3 Variants A/B/C =================
+        right_col = QVBoxLayout()
+        right_col.setSpacing(8)
+
+        calib_box = QGroupBox("3. 📝 Câu Văn Hiệu Chuẩn Khẩu Hình (Calibration Text)")
+        calib_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        c_lay = QVBoxLayout(calib_box)
+        c_lay.setContentsMargins(10, 6, 10, 8)
+        c_lay.setSpacing(6)
+
+        c_pre_row = QHBoxLayout()
+        lbl_cp = QLabel("Mẫu câu:")
+        lbl_cp.setMinimumWidth(70)
+        lbl_cp.setStyleSheet("font-weight: 600; color: #94a3b8;")
+        c_pre_row.addWidget(lbl_cp)
+        self.cb_calib_preset = CompactComboBox()
+        self.cb_calib_preset.currentIndexChanged.connect(self.on_calib_preset_changed)
+        c_pre_row.addWidget(self.cb_calib_preset, stretch=1)
+        c_lay.addLayout(c_pre_row)
+
+        self.txt_calib_text = QTextEdit()
+        self.txt_calib_text.setFixedHeight(78)
+        self.txt_calib_text.setPlaceholderText("Nhập câu văn dài 15–30 từ để AI dựng nhân vật giọng mới rõ ràng nhất...")
+        c_lay.addWidget(self.txt_calib_text)
+        right_col.addWidget(calib_box)
+
+        out_box = QGroupBox("4. 🎲 Sinh 3 Biến Thể AI (A · B · C) && Khóa Profile Độc Quyền")
+        o_lay = QVBoxLayout(out_box)
+        o_lay.setContentsMargins(10, 8, 10, 10)
+        o_lay.setSpacing(8)
+
+        gen_row = QHBoxLayout()
+        self.btn_gen_3 = QPushButton("🎲 Sinh 3 Biến Thể AI (A · B · C) Song Song")
+        self.btn_gen_3.setProperty("class", "btnPrimaryAction")
+        self.btn_gen_3.setMinimumHeight(36)
+        self.btn_gen_3.setStyleSheet("font-weight: bold;")
+        self.btn_gen_3.clicked.connect(self.start_preview_variants)
+        gen_row.addWidget(self.btn_gen_3, stretch=1)
+
+        self.btn_stop = QPushButton("⏹ Dừng")
+        self.btn_stop.setProperty("class", "btnDanger")
+        self.btn_stop.setMinimumHeight(36)
+        self.btn_stop.setMinimumWidth(86)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop_worker)
+        gen_row.addWidget(self.btn_stop)
+        o_lay.addLayout(gen_row)
+
+        # 3 Variant selector + audition cards (fixed widths -> zero jitter)
+        var_row = QHBoxLayout()
+        var_row.setSpacing(8)
+        self.variant_group = QButtonGroup(self)
+        self.variant_group.setExclusive(True)
+        self.btn_sel_vars = []
+        self.btn_play_vars = []
+        for idx_v, tag in enumerate(("Mẫu A", "Mẫu B", "Mẫu C")):
+            card = QFrame()
+            card.setStyleSheet(f"QFrame {{ background: {t['accent_bg']}; border: 1px solid {t['accent_border']}; border-radius: 8px; }}")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(8, 6, 8, 6)
+            cl.setSpacing(5)
+            b_sel = QPushButton(f"● Chọn {tag}")
+            b_sel.setProperty("segmented", "true")
+            b_sel.setCheckable(True)
+            b_sel.setChecked(idx_v == 0)
+            b_sel.setMinimumHeight(28)
+            b_sel.setEnabled(False)
+            b_sel.clicked.connect(lambda _chk=False, i=idx_v: self.select_variant(i))
+            self.variant_group.addButton(b_sel, idx_v)
+            cl.addWidget(b_sel)
+
+            b_play = QPushButton(f"▶ Nghe {tag}")
+            b_play.setProperty("class", "btnSecondary")
+            b_play.setMinimumHeight(28)
+            b_play.setEnabled(False)
+            b_play.clicked.connect(lambda _chk=False, i=idx_v: self.toggle_play_variant(i))
+            cl.addWidget(b_play)
+
+            self.btn_sel_vars.append(b_sel)
+            self.btn_play_vars.append(b_play)
+            var_row.addWidget(card, stretch=1)
+        o_lay.addLayout(var_row)
+
+        name_row = QHBoxLayout()
+        lbl_nm = QLabel("Tên Profile Mới:")
+        lbl_nm.setMinimumWidth(100)
+        lbl_nm.setStyleSheet("font-weight: 600; color: #94a3b8;")
+        name_row.addWidget(lbl_nm)
+        self.txt_new_name = QLineEdit()
+        self.txt_new_name.setPlaceholderText("Ví dụ: ai_blv_nam_bac_01...")
+        self.txt_new_name.setMinimumHeight(30)
+        name_row.addWidget(self.txt_new_name, stretch=1)
+        o_lay.addLayout(name_row)
+
+        self.btn_save = QPushButton("💾 KHÓA && LƯU GIỌNG AI ĐỘC QUYỀN (.PT)")
+        self.btn_save.setProperty("class", "btnPrimaryAction")
+        self.btn_save.setMinimumHeight(38)
+        self.btn_save.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self.btn_save.clicked.connect(self.start_save)
+        o_lay.addWidget(self.btn_save)
+
+        self.lbl_feedback = QLabel("Bấm '🎲 Sinh 3 Biến Thể AI' để nghe thử 3 giọng mới hoàn toàn rồi chọn lưu.")
+        self.lbl_feedback.setFixedHeight(28)
+        self.lbl_feedback.setStyleSheet("color: #64748b; font-weight: 600; font-size: 11px;")
+        o_lay.addWidget(self.lbl_feedback)
+        o_lay.addStretch()
+
+        right_col.addWidget(out_box, 1)
+
+        cols.addLayout(left_col, stretch=1)
+        cols.addLayout(right_col, stretch=1)
+        main_layout.addLayout(cols)
+
+        # Initialize defaults cleanly
+        self.on_lang_changed()
+        self.apply_design_preset()
+
+    def build_instruct_string(self) -> str:
+        parts = [
+            self.cb_gender.currentData() or "",
+            self.cb_age.currentData() or "",
+            self.cb_pitch.currentData() or "",
+            self.cb_accent.currentData() or "",
+            self.cb_style.currentData() or "",
+        ]
+        return sanitize_instruct_input(", ".join(p for p in parts if p))
+
+    def _update_instruct_preview(self):
+        inst = self.build_instruct_string()
+        self.lbl_instruct_preview.setText(f"Instruct: {inst or '(auto)'}")
+
+    def on_lang_changed(self):
+        lang = self.cb_lang.currentData() or "vi"
+        self.cb_accent.blockSignals(True)
+        self.cb_accent.clear()
+        for lbl, val in LANGUAGE_ACCENTS.get(lang, []):
+            if val:
+                self.cb_accent.addItem(lbl, val)
+        self.cb_accent.addItem("Trung tính (Không ép vùng miền)", "")
+        self.cb_accent.blockSignals(False)
+
+        self.cb_calib_preset.blockSignals(True)
+        self.cb_calib_preset.clear()
+        presets = MIX_LANGUAGE_PRESETS.get(lang, MIX_LANGUAGE_PRESETS["vi"])
+        for pname, ptxt in presets:
+            self.cb_calib_preset.addItem(pname, ptxt)
+        self.cb_calib_preset.blockSignals(False)
+        if presets:
+            self.txt_calib_text.setText(presets[0][1])
+        self._update_instruct_preview()
+
+    def on_calib_preset_changed(self):
+        txt = self.cb_calib_preset.currentData() or ""
+        if txt:
+            self.txt_calib_text.setText(txt)
+
+    def on_param_changed(self):
+        self._update_instruct_preview()
+
+    def apply_design_preset(self):
+        pid = self.cb_preset.currentData() or ""
+        preset = next((p for p in VOICE_DESIGN_PRESETS if p["id"] == pid), None)
+        if not preset:
+            return
+        idx_l = self.cb_lang.findData(preset["lang"])
+        if idx_l >= 0:
+            self.cb_lang.setCurrentIndex(idx_l)
+        for cb, key in (
+            (self.cb_gender, "gender"),
+            (self.cb_age, "age"),
+            (self.cb_pitch, "pitch"),
+            (self.cb_accent, "accent"),
+            (self.cb_style, "style"),
+        ):
+            idx = cb.findData(preset.get(key, ""))
+            if idx >= 0:
+                cb.setCurrentIndex(idx)
+        self.txt_new_name.setText(preset.get("name_hint", "ai_voice_custom"))
+        self._update_instruct_preview()
+
+    def show_feedback(self, msg, error=False):
+        self.lbl_feedback.setText(_single_line_status(msg))
+        self.lbl_feedback.setToolTip(msg or "")
+        self.lbl_feedback.setStyleSheet(f"color: {'#f43f5e' if error else '#34d399'}; font-weight: bold; font-size: 11px;")
+        if msg:
+            self.log(f"[Voice Design] {msg}")
+
+    def select_variant(self, idx: int):
+        if 0 <= idx < len(self.variants):
+            self.selected_idx = idx
+            tag = chr(65 + idx)
+            self.show_feedback(f"✓ Đang chọn Mẫu {tag} — bấm 'Khóa & Lưu' để xuất thành file .pt dùng mãi mãi.")
+
+    def toggle_play_variant(self, idx: int):
+        if idx >= len(self.variant_paths) or not os.path.exists(self.variant_paths[idx]):
+            return
+        import winsound
+        tag = f"Mẫu {chr(65 + idx)}"
+        if self.playing_idx == idx:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+            self.playing_idx = -1
+            self.btn_play_vars[idx].setText(f"▶ Nghe {tag}")
+            return
+        if self.playing_idx >= 0 and self.playing_idx < len(self.btn_play_vars):
+            winsound.PlaySound(None, winsound.SND_PURGE)
+            old_tag = f"Mẫu {chr(65 + self.playing_idx)}"
+            self.btn_play_vars[self.playing_idx].setText(f"▶ Nghe {old_tag}")
+        winsound.PlaySound(self.variant_paths[idx], winsound.SND_ASYNC | winsound.SND_FILENAME)
+        self.playing_idx = idx
+        self.btn_play_vars[idx].setText(f"⏹ Dừng {tag}")
+
+    def start_preview_variants(self):
+        client = self.get_client()
+        if not client or not client.is_configured():
+            self.show_feedback("❌ Vui lòng kết nối Google Colab GPU trước khi thiết kế giọng AI.", error=True)
+            return
+        calib_text = self.txt_calib_text.toPlainText().strip()
+        if not calib_text:
+            self.show_feedback("❌ Vui lòng nhập câu văn hiệu chuẩn.", error=True)
+            return
+
+        self.btn_gen_3.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        for b_s, b_p in zip(self.btn_sel_vars, self.btn_play_vars):
+            b_s.setEnabled(False)
+            b_p.setEnabled(False)
+        self.progress_func(20, "Voice Design: Đang sinh song song 3 biến thể A · B · C...")
+        self.show_feedback("⏳ Đang sinh 3 biến thể giọng AI độc quyền song song trên GPU...")
+
+        self.worker = VoiceDesignWorker(
+            instruct=self.build_instruct_string(),
+            calib_text=calib_text,
+            target_lang=self.cb_lang.currentData() or "vi",
+            speed=self.slider_speed.value() / 10.0,
+            num_variants=3,
+            num_step=32,
+            studio_mastering=self.chk_studio_mastering.isChecked(),
+            action="preview",
+            colab_client=client,
+        )
+        self.worker.progress.connect(self.on_worker_progress)
+        self.worker.variants_finished.connect(self.on_variants_finished)
+        self.worker.start()
+
+    def on_worker_progress(self, percent, step, msg):
+        self.progress_func(percent, f"[Voice Design] {step}: {msg}")
+        self.log(f"[Voice Design] {step}: {msg}")
+
+    def on_variants_finished(self, variants: list, error: str):
+        self.btn_gen_3.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.progress_func(0 if error else 100, "Voice Design: Lỗi" if error else "Đã sinh 3 biến thể A · B · C")
+
+        if error or not variants:
+            self.show_feedback(f"❌ Lỗi sinh giọng AI: {error or 'Không có dữ liệu'}", error=True)
+            return
+
+        self.variants = variants
+        self.variant_paths = []
+        self.selected_idx = 0
+        self.playing_idx = -1
+        prev_dir = os.path.join("user_data", "omnivoice", "previews")
+        os.makedirs(prev_dir, exist_ok=True)
+        ts = int(time.time())
+        for i, (wav, sr) in enumerate(variants[:3]):
+            tag = chr(65 + i)
+            p_wav = os.path.join(prev_dir, f"preview_design_{tag}_{ts}.wav")
+            sf.write(p_wav, wav, sr)
+            self.variant_paths.append(p_wav)
+            dur = len(wav) / float(sr or 24000)
+            self.btn_sel_vars[i].setEnabled(True)
+            self.btn_sel_vars[i].setText(f"● Mẫu {tag} ({dur:.1f}s)")
+            self.btn_sel_vars[i].setChecked(i == 0)
+            self.btn_play_vars[i].setEnabled(True)
+            self.btn_play_vars[i].setText(f"▶ Nghe Mẫu {tag}")
+        self.show_feedback("✅ Đã sinh xong 3 giọng AI độc quyền (A · B · C)! Nghe thử và chọn mẫu ưng ý nhất để lưu.")
+
+    def start_save(self):
+        new_name = self.txt_new_name.text().strip()
+        if not new_name:
+            self.show_feedback("❌ Vui lòng nhập Tên Profile Mới.", error=True)
+            return
+        client = self.get_client()
+        if not client or not client.is_configured():
+            self.show_feedback("❌ Vui lòng kết nối Google Colab GPU trước khi lưu.", error=True)
+            return
+        calib_text = self.txt_calib_text.toPlainText().strip()
+        if not calib_text:
+            self.show_feedback("❌ Vui lòng nhập câu văn hiệu chuẩn.", error=True)
+            return
+
+        sel_wav, sel_sr = (None, 24000)
+        if 0 <= self.selected_idx < len(self.variants):
+            sel_wav, sel_sr = self.variants[self.selected_idx]
+
+        self.btn_gen_3.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress_func(30, f"Voice Design: Đang khóa profile '{new_name}'...")
+        self.show_feedback(f"⏳ Đang trích xuất & khóa giọng AI độc quyền '{new_name}'...")
+
+        self.worker = VoiceDesignWorker(
+            instruct=self.build_instruct_string(),
+            calib_text=calib_text,
+            target_lang=self.cb_lang.currentData() or "vi",
+            speed=self.slider_speed.value() / 10.0,
+            num_step=32,
+            studio_mastering=self.chk_studio_mastering.isChecked(),
+            new_voice_name=new_name,
+            action="save",
+            colab_client=client,
+            selected_waveform=sel_wav,
+            selected_sr=sel_sr,
+        )
+        self.worker.progress.connect(self.on_worker_progress)
+        self.worker.finished.connect(self.on_save_finished)
+        self.worker.start()
+
+    def on_save_finished(self, voice_name: str, error: str):
+        self.btn_gen_3.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.progress_func(0 if error else 100, "Voice Design: Lỗi lưu" if error else f"Đã lưu '{voice_name}'")
+
+        if error:
+            self.show_feedback(f"❌ Lỗi lưu giọng AI: {error}", error=True)
+        else:
+            self.show_feedback(f"✅ Đã lưu giọng AI độc quyền '{voice_name}'! Sẵn sàng dùng ở mọi Workflow.")
+            self.voice_profile_saved.emit(voice_name)
+
+    def stop_worker(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.terminate()
+            self.worker.wait()
+            self.btn_gen_3.setEnabled(True)
+            self.btn_save.setEnabled(True)
+            self.btn_stop.setEnabled(False)
+            self.progress_func(0, "Đã dừng")
             self.show_feedback("⏹ Đã dừng tác vụ bởi người dùng.")
 
 
@@ -1588,18 +2182,29 @@ class CreateVoiceDialog(QDialog):
         self.prepare_worker = None
         self.prepared_audio_path = None
         self.is_playing_clean = False
+        self._centered_once = False
+        self._log_count = 0
+        self._wheel_guard = _DialogWheelGuard(self)
 
         self.setWindowTitle("🧬 Trình Tạo Profile Giọng Mẫu · G-OmniVoice Studio (VN · EN)")
-        self.resize(1320, 860)
-        self.setMinimumSize(1050, 750)
+        self.resize(1320, 820)
+        self.setMinimumSize(1040, 700)
         self.init_ui()
+        self._install_wheel_guards()
         self.center_on_screen()
+        self._centered_once = True
 
         # Auto-connect if URL is present
         if self.colab_client.is_configured():
             self.set_badge_status("connected", "Cloud GPU")
         elif self.default_url:
             self.connect_colab(silent=True)
+
+    def _install_wheel_guards(self):
+        for w in self.findChildren(QComboBox):
+            w.installEventFilter(self._wheel_guard)
+        for w in self.findChildren(QSlider):
+            w.installEventFilter(self._wheel_guard)
 
     def center_on_screen(self):
         screen = None
@@ -1634,10 +2239,14 @@ class CreateVoiceDialog(QDialog):
             self.btn_subtab_cross.setChecked(index == 1)
         if hasattr(self, "btn_subtab_mix"):
             self.btn_subtab_mix.setChecked(index == 2)
+        if hasattr(self, "btn_subtab_design"):
+            self.btn_subtab_design.setChecked(index == 3)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.center_on_screen()
+        if not getattr(self, "_centered_once", False):
+            self.center_on_screen()
+            self._centered_once = True
 
     def _ensure_hf_token_before_copy(self, platform_name: str):
         auto_inject = get_auto_inject_hf_token()
@@ -1718,51 +2327,55 @@ class CreateVoiceDialog(QDialog):
         layout.setContentsMargins(12, 8, 12, 8)
 
         t = get_theme_tokens()
-        # Header Title
+        # Compact Header Title + Inline Hint (saves vertical space, zero crowding)
         top_row = QHBoxLayout()
+        top_row.setSpacing(10)
         header_lbl = QLabel(f"🧬 TẠO PROFILE GIỌNG MẪU · <span style='color: {t['purple_text']};'>G-OMNIVOICE GPU</span>")
-        header_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {t['accent_text']}; letter-spacing: 0.5px;")
+        header_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {t['accent_text']}; letter-spacing: 0.4px;")
         top_row.addWidget(header_lbl)
+        desc_lbl = QLabel("Trích xuất vector (.pt) dùng chung cho toàn bộ Workflow · Hỗ trợ 100% Voice Design AI độc quyền")
+        desc_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        top_row.addWidget(desc_lbl)
         top_row.addStretch()
         layout.addLayout(top_row)
 
-        desc_lbl = QLabel("Chỉ cần 1 kết nối Colab GPU bất kỳ để trích xuất vector âm học (.pt). Profile sau khi tạo xong sẽ lưu vào máy và <b>dùng chung cho toàn bộ Workflow</b>.")
-        desc_lbl.setWordWrap(True)
-        desc_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 12px; margin-bottom: 2px;")
-        layout.addWidget(desc_lbl)
-
-        # Colab Connection Box
-        colab_box = QGroupBox("☁️ Kết nối Google Colab GPU")
+        # Compact Colab Connection Strip
+        colab_box = QGroupBox("☁️ Kết nối Google Colab / Kaggle GPU")
         colab_box_layout = QVBoxLayout(colab_box)
-        colab_box_layout.setSpacing(6)
+        colab_box_layout.setContentsMargins(10, 4, 10, 6)
+        colab_box_layout.setSpacing(4)
 
         colab_row = QHBoxLayout()
-        lbl_url = QLabel("Colab URL:")
+        colab_row.setSpacing(6)
+        lbl_url = QLabel("Cloud URL:")
         lbl_url.setStyleSheet("font-weight: bold; font-size: 12px;")
         colab_row.addWidget(lbl_url)
 
         self.txt_colab_url = QLineEdit()
-        self.txt_colab_url.setPlaceholderText("Dán link Cloudflare Colab (https://xxxx-xxxx.trycloudflare.com)")
+        self.txt_colab_url.setPlaceholderText("Dán link Cloudflare / Serveo / Localhost.run từ Colab...")
         self.txt_colab_url.setText(self.default_url)
-        self.txt_colab_url.setMinimumHeight(32)
+        self.txt_colab_url.setMinimumHeight(30)
         colab_row.addWidget(self.txt_colab_url, stretch=1)
 
         self.btn_connect = QPushButton("🔗 Kết nối")
         self.btn_connect.setProperty("class", "btnConnect")
-        self.btn_connect.setMinimumHeight(32)
+        self.btn_connect.setMinimumHeight(30)
+        self.btn_connect.setMinimumWidth(92)
         self.btn_connect.clicked.connect(lambda: self.connect_colab(silent=False))
         colab_row.addWidget(self.btn_connect)
 
         self.btn_colab_copy = QPushButton("📋 Copy Colab")
         self.btn_colab_copy.setProperty("class", "btnSecondary")
-        self.btn_colab_copy.setMinimumHeight(32)
+        self.btn_colab_copy.setMinimumHeight(30)
+        self.btn_colab_copy.setMinimumWidth(116)
         self.btn_colab_copy.setToolTip(f"Sao chép nhanh toàn bộ mã nguồn Google Colab (Batch {get_colab_batch_size()}) vào bộ nhớ tạm")
         self.btn_colab_copy.clicked.connect(self.quick_copy_colab_code)
         colab_row.addWidget(self.btn_colab_copy)
 
         self.btn_kaggle_copy = QPushButton("📋 Copy Kaggle")
         self.btn_kaggle_copy.setProperty("class", "btnSecondary")
-        self.btn_kaggle_copy.setMinimumHeight(32)
+        self.btn_kaggle_copy.setMinimumHeight(30)
+        self.btn_kaggle_copy.setMinimumWidth(118)
         self.btn_kaggle_copy.setToolTip(f"Sao chép nhanh toàn bộ mã nguồn Kaggle Dual-GPU (T4 x2 · 2x GPU Song Song · Batch {get_colab_batch_size()}) vào bộ nhớ tạm")
         self.btn_kaggle_copy.clicked.connect(self.quick_copy_kaggle_code)
         colab_row.addWidget(self.btn_kaggle_copy)
@@ -1771,13 +2384,13 @@ class CreateVoiceDialog(QDialog):
         self.lbl_badge.setStyleSheet(get_status_badge_stylesheet("disconnected"))
         colab_row.addWidget(self.lbl_badge)
         colab_box_layout.addLayout(colab_row)
-        apply_elevated_shadow(colab_box, blur_radius=28, offset_y=5, alpha=165)
+        apply_elevated_shadow(colab_box, blur_radius=24, offset_y=4, alpha=145)
         layout.addWidget(colab_box)
 
-        # 3D Liquid Glass Pill Tab Navigation Dock
+        # 3D Liquid Glass Pill Tab Navigation Dock (4 Tabs: Std, Cross-lingual, Mix Voice, Voice Design AI)
         nav_dock = QFrame()
         nav_dock.setObjectName("tabNavDock")
-        apply_elevated_shadow(nav_dock, blur_radius=26, offset_y=4, alpha=155)
+        apply_elevated_shadow(nav_dock, blur_radius=24, offset_y=4, alpha=145)
         nav_layout = QHBoxLayout(nav_dock)
         nav_layout.setContentsMargins(8, 5, 10, 5)
         nav_layout.setSpacing(8)
@@ -1789,7 +2402,7 @@ class CreateVoiceDialog(QDialog):
         self.btn_subtab_std.setCursor(Qt.PointingHandCursor)
         self.btn_subtab_std.clicked.connect(lambda: self.switch_subtab(0))
 
-        self.btn_subtab_cross = QPushButton("🌐 Cross-lingual Voice Cloning")
+        self.btn_subtab_cross = QPushButton("🌐 Cross-lingual")
         self.btn_subtab_cross.setProperty("class", "tabNavBtn")
         self.btn_subtab_cross.setCheckable(True)
         self.btn_subtab_cross.setCursor(Qt.PointingHandCursor)
@@ -1801,9 +2414,17 @@ class CreateVoiceDialog(QDialog):
         self.btn_subtab_mix.setCursor(Qt.PointingHandCursor)
         self.btn_subtab_mix.clicked.connect(lambda: self.switch_subtab(2))
 
+        self.btn_subtab_design = QPushButton("✨ Thiết Kế Giọng AI")
+        self.btn_subtab_design.setProperty("class", "tabNavBtn")
+        self.btn_subtab_design.setCheckable(True)
+        self.btn_subtab_design.setCursor(Qt.PointingHandCursor)
+        self.btn_subtab_design.setToolTip("Tạo giọng AI độc quyền 100% từ mô tả (0% liên quan giọng gốc) — sinh 3 mẫu A/B/C để chọn")
+        self.btn_subtab_design.clicked.connect(lambda: self.switch_subtab(3))
+
         nav_layout.addWidget(self.btn_subtab_std)
         nav_layout.addWidget(self.btn_subtab_cross)
         nav_layout.addWidget(self.btn_subtab_mix)
+        nav_layout.addWidget(self.btn_subtab_design)
         nav_layout.addStretch()
 
         t_nav = get_theme_tokens()
@@ -1927,6 +2548,7 @@ class CreateVoiceDialog(QDialog):
         self.btn_play_clean = QPushButton("▶ Nghe Thử Âm")
         self.btn_play_clean.setProperty("class", "btnSecondary")
         self.btn_play_clean.setMinimumHeight(34)
+        self.btn_play_clean.setMinimumWidth(148)
         self.btn_play_clean.setEnabled(False)
         self.btn_play_clean.clicked.connect(self.toggle_play_clean)
         smart_btn_row.addWidget(self.btn_play_clean)
@@ -2066,10 +2688,11 @@ class CreateVoiceDialog(QDialog):
         scroll_std.setWidget(tab_std)
         self.subtabs.addTab(scroll_std, "🎙️ Tạo Voice Chuẩn")
 
-        # Sub-tab 2: Cross-lingual Voice Cloning (Scrollable for perfect display at any resolution)
+        # Sub-tab 2: Cross-lingual Voice Cloning
         self.cross_widget = CrossLingualVoiceWidget(
             colab_client_getter=lambda: self.colab_client,
             log_func=self.log,
+            progress_func=self.set_unified_progress,
             parent=self
         )
         self.cross_widget.voice_profile_saved.connect(self.on_dialog_cross_saved)
@@ -2078,12 +2701,13 @@ class CreateVoiceDialog(QDialog):
         scroll_cross.setFrameShape(QFrame.NoFrame)
         scroll_cross.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll_cross.setWidget(self.cross_widget)
-        self.subtabs.addTab(scroll_cross, "🌐 Cross-lingual Voice Cloning")
+        self.subtabs.addTab(scroll_cross, "🌐 Cross-lingual")
 
-        # Sub-tab 3: Mix Voice (Voice Morphing & Fusion Studio)
+        # Sub-tab 3: Mix Voice (Neural Re-Synthesis & Fusion Studio)
         self.mix_widget = MixVoiceWidget(
             colab_client_getter=lambda: self.colab_client,
             log_func=self.log,
+            progress_func=self.set_unified_progress,
             parent=self
         )
         self.mix_widget.voice_profile_saved.connect(self.on_dialog_mix_saved)
@@ -2094,29 +2718,85 @@ class CreateVoiceDialog(QDialog):
         scroll_mix.setWidget(self.mix_widget)
         self.subtabs.addTab(scroll_mix, "🎛️ Mix Voice")
 
-        self.subtabs.setMinimumHeight(450)
+        # Sub-tab 4: Voice Design AI (100% Độc Quyền — 0% Giọng Gốc)
+        self.design_widget = VoiceDesignWidget(
+            colab_client_getter=lambda: self.colab_client,
+            log_func=self.log,
+            progress_func=self.set_unified_progress,
+            parent=self
+        )
+        self.design_widget.voice_profile_saved.connect(self.on_dialog_design_saved)
+        scroll_design = QScrollArea()
+        scroll_design.setWidgetResizable(True)
+        scroll_design.setFrameShape(QFrame.NoFrame)
+        scroll_design.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll_design.setWidget(self.design_widget)
+        self.subtabs.addTab(scroll_design, "✨ Thiết Kế Giọng AI")
+
+        self.subtabs.setMinimumHeight(440)
         layout.addWidget(self.subtabs, stretch=1)
 
-        # Progress and Log
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setValue(0)
-        layout.addWidget(self.progress_bar)
-
+        # Collapsible Log Drawer (hidden by default so all 4 tabs stay spacious & uncrushed)
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
-        self.txt_log.setPlaceholderText("Nhật ký xử lý...")
-        self.txt_log.setMaximumHeight(34)
+        self.txt_log.setPlaceholderText("Nhật ký chi tiết xử lý giọng...")
+        self.txt_log.setFixedHeight(120)
+        self.txt_log.hide()
         layout.addWidget(self.txt_log)
 
-        # Close Button Row
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
+        # Unified Bottom Bar: Progress + 1-line Status + Collapsible Log Toggle + Close
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(220)
+        self.progress_bar.setFixedHeight(20)
+        bottom_row.addWidget(self.progress_bar)
+
+        self.lbl_bottom_status = QLabel("Sẵn sàng · Chọn tab phía trên để tạo hoặc thiết kế giọng AI")
+        self.lbl_bottom_status.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        bottom_row.addWidget(self.lbl_bottom_status, stretch=1)
+
+        self.btn_toggle_log = QPushButton("📋 Log (0) ▴")
+        self.btn_toggle_log.setProperty("class", "btnSecondary")
+        self.btn_toggle_log.setCheckable(True)
+        self.btn_toggle_log.setMinimumHeight(30)
+        self.btn_toggle_log.setMinimumWidth(104)
+        self.btn_toggle_log.clicked.connect(self.toggle_log_drawer)
+        bottom_row.addWidget(self.btn_toggle_log)
+
         btn_close = QPushButton("Đóng Hộp Thoại")
         btn_close.setProperty("class", "btnSecondary")
-        btn_close.setMinimumHeight(32)
+        btn_close.setMinimumHeight(30)
+        btn_close.setMinimumWidth(116)
         btn_close.clicked.connect(self.close)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
+        bottom_row.addWidget(btn_close)
+        layout.addLayout(bottom_row)
+
+    def toggle_log_drawer(self):
+        show = self.btn_toggle_log.isChecked()
+        self.txt_log.setVisible(show)
+        arrow = "▾" if show else "▴"
+        self.btn_toggle_log.setText(f"📋 Log ({self._log_count}) {arrow}")
+
+    def set_unified_progress(self, percent: int, status_text: str = ""):
+        try:
+            self.progress_bar.setValue(max(0, min(100, int(percent))))
+        except Exception:
+            pass
+        if status_text and hasattr(self, "lbl_bottom_status"):
+            self.lbl_bottom_status.setText(_single_line_status(status_text, 95))
+
+    def on_dialog_design_saved(self, voice_name):
+        self.log(f"Profile Voice Design AI độc quyền '{voice_name}' đã được lưu thành công!")
+        if self.main_window and hasattr(self.main_window, 'refresh_all_workflows_voices'):
+            self.main_window.refresh_all_workflows_voices(newly_created_voice=voice_name)
+        if hasattr(self, 'cross_widget'):
+            self.cross_widget.refresh_source_voices(newly_created_voice=voice_name)
+        if hasattr(self, 'mix_widget'):
+            self.mix_widget.refresh_source_voices(newly_created_voice=voice_name)
+        self.voice_created_signal.emit(voice_name)
 
     def on_dialog_cross_saved(self, voice_name):
         self.log(f"Profile đa ngữ '{voice_name}' đã được lưu thành công!")
@@ -2136,7 +2816,11 @@ class CreateVoiceDialog(QDialog):
         self.voice_created_signal.emit(voice_name)
 
     def log(self, msg):
+        self._log_count = getattr(self, "_log_count", 0) + 1
         self.txt_log.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+        if hasattr(self, "btn_toggle_log"):
+            arrow = "▾" if self.btn_toggle_log.isChecked() else "▴"
+            self.btn_toggle_log.setText(f"📋 Log ({self._log_count}) {arrow}")
 
     def set_badge_status(self, status, detail=""):
         if status == "connected":
